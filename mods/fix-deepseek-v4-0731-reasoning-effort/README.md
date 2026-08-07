@@ -9,7 +9,8 @@ that was built before upstream vLLM fixed it.
 The B12X image lineage was built from vLLM
 `30038602b71395f481ef4a6edfe4fcf8551d9c15` (2026-07-30). On that runtime:
 
-- `low`, `minimal`, `medium`, and any unrecognised string collapse to `high`.
+- `low`, `minimal`, `medium`, and any unrecognised string collapse to `high` —
+  silently, in the public wrapper, before any validation runs.
 - `high` is accepted but injects **no** effort preamble at all.
 - `max` and `xhigh` inject the *high* text.
 - The official `max` prompt does not exist in the runtime.
@@ -30,12 +31,30 @@ DeepSeek V4 0731 reasoning effort prompts & mappings", PR #50580, merged
   table (`low` empty, `high`, `max`), defaults `None` to `low`, and asserts on
   anything outside that set.
 - `vllm/tokenizers/deepseek_v4.py` — maps `low`/`minimal`/`medium` to `low`,
-  `max` to `max`, `xhigh` to `high`, and defaults to thinking mode when the
-  caller passes no `thinking` kwarg.
+  `max` to `max`, `high` to `high`, `none` to thinking-off, and defaults to
+  thinking mode when the caller passes no `thinking` kwarg.
 
-Nothing else. `tests/test_deepseek_v4_reasoning_effort.py` compares the patched
-files byte-for-byte against the upstream post-fix sources, so an extra edit
-fails the suite.
+### The one deliberate deviation from upstream
+
+Upstream ends that mapping with a catch-all — `else: reasoning_effort = "high"`
+— so an unrecognised value such as `ultra` is **silently escalated to `high`**
+in the public `apply_chat_template` wrapper, before the encoder's official-level
+assertion can ever see it. The checkpoint contract this mod exists to satisfy
+requires the opposite: *"invalid effort strings are rejected or normalized
+safely, never silently escalated."*
+
+So this mod replaces that catch-all with an explicit whitelist and a
+`ValueError`. The accepted public set is exactly
+`none`, `minimal`, `low`, `medium`, `high`, `max`; every one of them keeps
+upstream's own mapping and renders the official prompt form byte-for-byte.
+Anything else — including `xhigh`, `HIGH`, and the empty string — is refused.
+
+Nothing else differs. `tests/test_deepseek_v4_reasoning_effort.py` compares the
+patched encoder byte-for-byte against the upstream post-fix source, and compares
+the patched wrapper against upstream's text with that single substitution
+applied — so any *other* edit fails the suite. The same suite executes the
+public wrapper (with the third-party imports stubbed) to prove the rejection
+happens on the served path, not only at the encoding layer.
 
 Upstream's `rust/src/chat/src/renderer/deepseek_v4/` half of that commit is
 compiled into the wheel and is out of reach of a runtime mod. It is not needed

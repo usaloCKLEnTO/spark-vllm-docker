@@ -11,8 +11,19 @@ text, and the official `max` form does not exist.
 
 This patcher rewrites `vllm/tokenizers/deepseek_v4.py` and
 `vllm/tokenizers/deepseek_v4_encoding.py` in place, carrying the Python half of
-that commit and nothing else. It fails closed: if either file does not match the
-exact pre-fix shape, it refuses rather than guessing.
+that commit. It fails closed: if either file does not match the exact pre-fix
+shape, it refuses rather than guessing.
+
+One deliberate deviation from upstream, and only one. Upstream's public
+`apply_chat_template` still ends its effort mapping with a catch-all
+`else: reasoning_effort = "high"`, so an unrecognised external value such as
+`ultra` is silently *escalated* to `high` before it ever reaches
+`encode_messages`, where the official-level assertion lives. The checkpoint
+contract this mod exists to satisfy requires an invalid effort string to be
+rejected, never silently escalated, so the catch-all is replaced with an
+explicit whitelist and a `ValueError`. The official `none`/`minimal`/`low`/
+`medium`/`high`/`max` mappings are byte-identical to upstream's; the deviation
+is confined to what upstream does with everything else.
 """
 
 from __future__ import annotations
@@ -116,6 +127,25 @@ TOKENIZER_EFFORT_ANCHOR = (
     '                reasoning_effort = "high"\n'
 )
 
+# Upstream's own catch-all tail, kept here as the exact text the deviation
+# replaces. `tests/test_deepseek_v4_reasoning_effort.py` re-derives the expected
+# patched file as `upstream.replace(UPSTREAM_ESCALATION_TAIL, ...)`, so this is
+# the single documented difference and any other edit still fails the suite.
+TOKENIZER_ESCALATION_TAIL = (
+    "            else:\n"
+    '                reasoning_effort = "high"\n'
+)
+
+TOKENIZER_REJECTION_TAIL = (
+    '            elif reasoning_effort == "high":\n'
+    '                reasoning_effort = "high"\n'
+    "            else:\n"
+    "                raise ValueError(\n"
+    '                    f"Invalid reasoning effort: {reasoning_effort}, expected "\n'
+    "                    \"one of ['none', 'minimal', 'low', 'medium', 'high', 'max']\"\n"
+    "                )\n"
+)
+
 TOKENIZER_EFFORT_REPLACEMENT = (
     "            if not isinstance(reasoning_effort, str):\n"
     '                reasoning_effort = "high" if thinking_enabled else None\n'
@@ -126,12 +156,11 @@ TOKENIZER_EFFORT_REPLACEMENT = (
     '                reasoning_effort = "max"\n'
     '            elif reasoning_effort in ("low", "minimal", "medium"):\n'
     '                reasoning_effort = "low"\n'
-    "            else:\n"
-    '                reasoning_effort = "high"\n'
-)
+) + TOKENIZER_REJECTION_TAIL
 
-# Post-state fingerprints. The patched files are byte-identical to upstream's,
-# so idempotency is detected structurally rather than with an injected marker.
+# Post-state fingerprints. The patched encoder is byte-identical to upstream's
+# and the patched wrapper differs from it only by the rejection tail, so
+# idempotency is detected structurally rather than with an injected marker.
 ENCODING_PATCHED_MARKERS = (
     "REASONING_EFFORT_PROMPTS",
     "DEFAULT_REASONING_EFFORT",
@@ -140,6 +169,7 @@ ENCODING_PATCHED_MARKERS = (
 TOKENIZER_PATCHED_MARKERS = (
     "thinking_enabled",
     'elif reasoning_effort in ("low", "minimal", "medium"):',
+    "raise ValueError(",
 )
 
 TARGETS = ("deepseek_v4.py", "deepseek_v4_encoding.py")
@@ -196,6 +226,11 @@ def patch_encoding(text: str) -> str:
 
 def patch_tokenizer(text: str) -> str:
     if all(marker in text for marker in TOKENIZER_PATCHED_MARKERS):
+        if TOKENIZER_ESCALATION_TAIL in text:
+            raise Refused(
+                "deepseek_v4.py is half-patched: the strict rejection branch and "
+                "the silent-escalation catch-all both exist"
+            )
         compile(text, "<patched deepseek_v4.py>", "exec")
         return text
 
@@ -211,6 +246,12 @@ def patch_tokenizer(text: str) -> str:
         TOKENIZER_EFFORT_REPLACEMENT,
         "reasoning-effort mapping block in apply_chat_template()",
     )
+    # An unrecognised effort must never reach encode_messages pre-normalised
+    # to `high`; that is the escalation the checkpoint contract forbids.
+    if TOKENIZER_ESCALATION_TAIL in patched:
+        raise Refused(
+            "silent-escalation catch-all still present after patching deepseek_v4.py"
+        )
     compile(patched, "<patched deepseek_v4.py>", "exec")
     return patched
 

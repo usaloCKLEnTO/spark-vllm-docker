@@ -26,6 +26,30 @@ to the pre-image of that commit's diff — no other change touched them in
 between, which is why the mod reproduces the upstream correction exactly rather
 than approximating it.
 
+## `vllm-77434861/` — upstream's post-fix sources, used as the fidelity baseline
+
+The mod is **not** byte-identical to these files, and the difference is
+deliberate and singular. `deepseek_v4_encoding.py` is reproduced exactly.
+`deepseek_v4.py` is reproduced exactly except for upstream's catch-all tail in
+`apply_chat_template`:
+
+```python
+            else:
+                reasoning_effort = "high"
+```
+
+Upstream keeps that branch, so an unrecognised external effort — `ultra`,
+`xhigh`, `HIGH`, `""` — is rewritten to `high` in the public wrapper *before*
+`encode_messages`' `assert reasoning_effort in REASONING_EFFORT_PROMPTS` can
+refuse it. That is a silent escalation, and the checkpoint contract the goldens
+below come from forbids it. The mod therefore substitutes an explicit `high`
+branch plus a `ValueError` for that tail and changes nothing else.
+
+`TestUpstreamFidelity` encodes this honestly: it re-derives the whole expected
+`deepseek_v4.py` as upstream's text with that one substitution applied, so the
+deviation is pinned in the test rather than merely described here, and any
+additional edit still fails.
+
 ## `golden/` — the official prompt forms
 
 Rendered by `encoding/encoding_dsv4.py` as published in the pinned checkpoint

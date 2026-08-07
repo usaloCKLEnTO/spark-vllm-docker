@@ -33,4 +33,5 @@ python3 "$PATCHER" --check "$TARGET_DIR"
 find "$TARGET_DIR" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
 
 echo "$PREFIX low / high / max now render the official 0731 prompt forms."
+echo "$PREFIX invalid effort strings are rejected, never escalated to high."
 echo "=== OK: reasoning effort matches the checkpoint's encoding/encoding_dsv4.py ==="
