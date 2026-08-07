@@ -66,18 +66,32 @@ def _log_draft_quant_evidence(self) -> None:
         weight = getattr(module, "w13_weight", None)
         scale = getattr(module, "w13_weight_scale", None)
         if weight is None or scale is None:
-            return "scale_kind=UNKNOWN scale_block=UNKNOWN"
+            return (
+                "scale_kind=UNKNOWN scale_block=UNKNOWN "
+                "weight_dtype=UNKNOWN scale_dtype=UNKNOWN"
+            )
+
+        block = "UNKNOWN"
         try:
             # w13_weight packs two FP4 values per byte, so the unpacked width
-            # is twice the stored one.
-            block = (weight.shape[-1] * 2) // scale.shape[-1]
+            # is twice the stored one. Report a block size ONLY when the
+            # division is exact and both widths are positive -- a floor
+            # division would turn a nonsense width like 223 into a
+            # respectable-looking 32.
+            packed_width = int(weight.shape[-1])
+            scale_width = int(scale.shape[-1])
+            if packed_width > 0 and scale_width > 0:
+                unpacked_width = packed_width * 2
+                if unpacked_width % scale_width == 0:
+                    block = unpacked_width // scale_width
         except Exception:
             block = "UNKNOWN"
+
         return (
-            f"scale_kind={getattr(scale, 'quant_method', 'UNKNOWN')} "
+            f"scale_kind={getattr(scale, 'quant_method', None) or 'UNKNOWN'} "
             f"scale_block={block} "
-            f"weight_dtype={getattr(weight, 'dtype', 'UNKNOWN')} "
-            f"scale_dtype={getattr(scale, 'dtype', 'UNKNOWN')}"
+            f"weight_dtype={getattr(weight, 'dtype', None) or 'UNKNOWN'} "
+            f"scale_dtype={getattr(scale, 'dtype', None) or 'UNKNOWN'}"
         )
 
     hf_config = getattr(self, "config", None)

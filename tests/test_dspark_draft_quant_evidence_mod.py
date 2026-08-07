@@ -83,17 +83,24 @@ def load_injected_method():
 HIDDEN = 7168
 
 
-def _mega_moe_experts(class_name):
+def _mega_moe_experts(
+    class_name,
+    scale_width=HIDDEN // 32,
+    weight_dtype="torch.uint8",
+    scale_dtype="torch.uint8",
+    scale_kind="block",
+    packed_width=HIDDEN // 2,
+):
     """The mega-MoE routed experts: no quant_method, MX geometry in params.
 
     Mirrors DeepseekV4MegaMoEExperts as observed in the instrumented run --
     w13_weight packs two FP4 values per byte, and w13_weight_scale carries one
-    E8M0 scale per 32 weights.
+    E8M0 scale per 32 weights. The knobs exist so tests can bend one dimension
+    at a time.
     """
-    weight = _Stub(shape=(256, 4096, HIDDEN // 2), dtype="torch.uint8")
-    scale = _Stub(
-        shape=(256, 4096, HIDDEN // 32), dtype="torch.uint8", quant_method="block"
-    )
+    weight = _Stub(shape=(256, 4096, packed_width), dtype=weight_dtype)
+    scale = _Stub(shape=(256, 4096, scale_width), dtype=scale_dtype,
+                  quant_method=scale_kind)
     module = type(class_name, (), {})()
     module.w13_weight = weight
     module.w13_weight_scale = scale
@@ -101,16 +108,22 @@ def _mega_moe_experts(class_name):
 
 
 def build_model(routed="DeepseekV4MegaMoEExperts", shared="Fp8LinearMethod",
-                stages=STAGES, routed_has_quant_method=False):
-    """A stand-in shaped like DSparkDeepseekV4ForCausalLM's real attributes."""
+                stages=STAGES, routed_has_quant_method=False,
+                bend_stage=None, **geometry):
+    """A stand-in shaped like DSparkDeepseekV4ForCausalLM's real attributes.
+
+    `bend_stage` applies `geometry` to that stage only, so a test can prove a
+    later stage is judged on its own evidence.
+    """
     layers = []
-    for _ in range(stages):
+    for stage in range(stages):
+        stage_geometry = geometry if (bend_stage is None or bend_stage == stage) else {}
         if not routed:
             experts = None
         elif routed_has_quant_method:
             experts = _Stub(quant_method=_named(routed))
         else:
-            experts = _mega_moe_experts(routed)
+            experts = _mega_moe_experts(routed, **stage_geometry)
         ffn = _Stub(
             experts=experts,
             shared_experts=(
@@ -321,6 +334,105 @@ class TestInstrumentationSatisfiesTheShippedContracts(unittest.TestCase):
                 self.assertIn(
                     "mtp.1:shared_method", result.stdout + result.stderr
                 )
+
+    def test_the_emitted_geometry_matches_the_fixture(self):
+        """The contract's field patterns and the fixture describe one reality."""
+        expected = FIXTURE["expected_routed_packing"]
+        routed = [line for line in emit() if "routed_experts" in line][0]
+        for key in ("scale_kind", "scale_block", "weight_dtype", "scale_dtype"):
+            with self.subTest(field=key):
+                self.assertIn(f"{key}={expected[key]}", routed)
+
+    def test_a_non_divisible_scale_width_cannot_masquerade_as_block_32(self):
+        """Floor division turned a nonsense width of 223 into a tidy 32."""
+        lines = emit(scale_width=223)
+        routed = [line for line in lines if "routed_experts" in line][0]
+        self.assertNotIn("scale_block=32", routed)
+        self.assertIn("scale_block=UNKNOWN", routed)
+        for contract in CONTRACTS:
+            with self.subTest(contract=contract.name):
+                result = run_checker(full_log(lines), contract)
+                self.assertEqual(result.returncode, 1)
+
+    def test_a_zero_or_negative_dimension_is_unresolved(self):
+        for width in (0, -1):
+            with self.subTest(scale_width=width):
+                routed = [ln for ln in emit(scale_width=width) if "routed_experts" in ln][0]
+                self.assertIn("scale_block=UNKNOWN", routed)
+
+    def test_a_real_but_wrong_block_size_is_refused(self):
+        """16 is NVFP4's block size, and it divides exactly — a real number."""
+        for block in (16, 64):
+            with self.subTest(block=block):
+                lines = emit(scale_width=HIDDEN // block)
+                routed = [ln for ln in lines if "routed_experts" in ln][0]
+                self.assertIn(f"scale_block={block}", routed)
+                result = run_checker(full_log(lines), CONTRACTS[0])
+                self.assertEqual(result.returncode, 1, f"block {block} accepted")
+
+    def test_a_literal_320_or_321_block_is_refused_by_the_contract(self):
+        for bogus in ("320", "321"):
+            with self.subTest(block=bogus):
+                lines = [
+                    line.replace("scale_block=32 ", f"scale_block={bogus} ")
+                    for line in emit()
+                ]
+                result = run_checker(full_log(lines), CONTRACTS[0])
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("mtp.0:routed_method", result.stdout + result.stderr)
+
+    def test_geometry_is_required_on_every_stage_not_just_the_first(self):
+        """mtp.0 being correct must not vouch for mtp.1 or mtp.2."""
+        for stage in range(STAGES):
+            with self.subTest(bent_stage=stage):
+                # block 17: divides exactly, so it is a real number, just wrong.
+                lines = emit(bend_stage=stage, scale_width=(HIDDEN // 17))
+                result = run_checker(full_log(lines), CONTRACTS[0])
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(
+                    f"mtp.{stage}:routed_method", result.stdout + result.stderr
+                )
+
+    def test_a_wrong_scale_kind_or_dtype_on_any_stage_is_refused(self):
+        bends = {
+            "scale_kind": {"scale_kind": "tensor"},
+            "weight_dtype": {"weight_dtype": "torch.int8"},
+            "scale_dtype": {"scale_dtype": "torch.float8_e4m3fn"},
+        }
+        for field, geometry in bends.items():
+            for stage in range(STAGES):
+                with self.subTest(field=field, stage=stage):
+                    lines = emit(bend_stage=stage, **geometry)
+                    result = run_checker(full_log(lines), CONTRACTS[0])
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(
+                        f"mtp.{stage}:routed_method", result.stdout + result.stderr
+                    )
+
+    def test_a_quant_method_backed_module_without_geometry_is_refused(self):
+        """The contract must not advertise a native form that cannot pass.
+
+        `Mxfp4MoEMethod` is deliberately absent from native_draft_quant: such a
+        module has no w13_* parameters, so it could never satisfy the geometry
+        the routed family requires.
+        """
+        lines = emit(routed="Mxfp4MoEMethod", routed_has_quant_method=True)
+        routed = [line for line in lines if "routed_experts" in line][0]
+        self.assertIn("method=Mxfp4MoEMethod", routed)
+        self.assertIn("scale_block=UNKNOWN", routed)
+        for contract in CONTRACTS:
+            with self.subTest(contract=contract.name):
+                import yaml
+
+                native = yaml.safe_load(contract.read_text())["native_draft_quant"]
+                self.assertNotIn(
+                    "Mxfp4MoEMethod",
+                    native,
+                    "contract advertises a native value that cannot satisfy its "
+                    "own geometry requirements",
+                )
+                result = run_checker(full_log(lines), contract)
+                self.assertEqual(result.returncode, 1)
 
     def test_a_missing_shared_family_on_one_stage_is_refused(self):
         lines = [

@@ -535,6 +535,33 @@ class TestMalformedContractsAreUsageErrors(EvidenceCase):
                 "native_family": 5,
             }
         },
+        "per-stage-fields-not-map": {
+            "per_stage_method": {
+                "pattern": "{stage} {family} (?P<value>x)",
+                "native_family": "routed",
+                "native_field_patterns": ["scale_block=32"],
+            }
+        },
+        "per-stage-fields-nonstr": {
+            "per_stage_method": {
+                "pattern": "{stage} {family} (?P<value>x)",
+                "native_family": "routed",
+                "native_field_patterns": {"scale_block": 32},
+            }
+        },
+        "per-stage-fields-bad-regex": {
+            "per_stage_method": {
+                "pattern": "{stage} {family} (?P<value>x)",
+                "native_family": "routed",
+                "native_field_patterns": {"scale_block": "([unclosed"},
+            }
+        },
+        "per-stage-fields-without-native-family": {
+            "per_stage_method": {
+                "pattern": "{stage} {family} (?P<value>x)",
+                "native_field_patterns": {"scale_block": "scale_block=32"},
+            }
+        },
         "unresolved-values-empty": {"unresolved_values": []},
         "unresolved-values-not-list": {"unresolved_values": "UNKNOWN"},
     }

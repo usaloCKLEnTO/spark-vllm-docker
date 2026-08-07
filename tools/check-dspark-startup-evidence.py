@@ -277,6 +277,36 @@ def validate_types(contract: dict, path: Path | None) -> None:
                     f"{where}: per_stage_method.pattern has no (?P<value>...) "
                     "group, so no method could be read from a matching line"
                 )
+            fields = value.get("native_field_patterns")
+            if fields is not None:
+                if not isinstance(fields, dict):
+                    raise ContractError(
+                        f"{where}: per_stage_method.native_field_patterns must be "
+                        f"a mapping, got {type(fields).__name__}"
+                    )
+                if not value.get("native_family"):
+                    raise ContractError(
+                        f"{where}: per_stage_method.native_field_patterns is set "
+                        "but native_family is not, so the fields would never be "
+                        "asserted against any family"
+                    )
+                for field_name, field_pattern in fields.items():
+                    if not isinstance(field_name, str) or not isinstance(
+                        field_pattern, str
+                    ):
+                        raise ContractError(
+                            f"{where}: per_stage_method.native_field_patterns must "
+                            "map string names to string patterns; got "
+                            f"{field_name!r}: {field_pattern!r}"
+                        )
+                    try:
+                        re.compile(field_pattern)
+                    except re.error as exc:
+                        raise ContractError(
+                            f"{where}: per_stage_method.native_field_patterns"
+                            f"[{field_name!r}] is not a valid regex: {exc}"
+                        ) from exc
+
             family = value.get("native_family")
             if family is not None and not isinstance(family, str):
                 raise ContractError(
@@ -569,11 +599,13 @@ def check_per_stage_method(lines: list[str], contract: dict) -> list:
                 .replace("{family}", re.escape(family))
             )
             values = []
+            matched_lines = []
             empty_captures = 0
             for line in lines:
                 match = pattern.search(line)
                 if not match:
                     continue
+                matched_lines.append(line)
                 captured = match.group("value")
                 # An optional or zero-width capture group matches while
                 # capturing nothing. That is a line with no method on it, not a
@@ -629,6 +661,30 @@ def check_per_stage_method(lines: list[str], contract: dict) -> list:
                 continue
 
             if family == native_family:
+                # Structured geometry, asserted on the SAME line and on EVERY
+                # stage. A single global match would let mtp.0 carry mtp.1 and
+                # mtp.2.
+                missing_field = None
+                for field, field_pattern in (spec.get("native_field_patterns") or {}).items():
+                    compiled_field = re.compile(field_pattern)
+                    if not all(compiled_field.search(line) for line in matched_lines):
+                        missing_field = field
+                        break
+                if missing_field is not None:
+                    results.append(
+                        {
+                            "name": name,
+                            "ok": False,
+                            "reason": (
+                                f"{stage} does not report the required "
+                                f"{missing_field!r} evidence for the {family} "
+                                "expert family on every reporting line"
+                            ),
+                            "observed": [ln.strip() for ln in matched_lines][:3],
+                        }
+                    )
+                    continue
+
                 wrong = sorted(
                     {
                         v
