@@ -524,15 +524,27 @@ class TestDraftScopeIsEnforced(EvidenceCase):
         self.assertIn("no DRAFT-SCOPED", result.stdout)
 
     def test_a_marker_inside_a_UNICODE_identifier_is_not_a_token(self):
-        """ASCII lookarounds let `drafté_quantization` through: `é` is outside
-        `[0-9A-Za-z_]`, so the boundary appeared satisfied while the marker was
-        still embedded in a larger identifier."""
+        """A marker embedded in a larger identifier is not a token.
+
+        Two boundary rules failed here in turn. `[0-9A-Za-z_]` let `é` through;
+        `\\w` then let through what it does not cover — combining marks (Mn)
+        and connector punctuation (Pc) other than `_` — even though both
+        continue a Python identifier. The cases below are DECOMPOSED and
+        literal: `draft` + U+0308, not a precomposed `ä`.
+        """
         cases = {
             "latin-1 accent": "drafté_quantization=mxfp4",
             "sharp s": "draftß_quantization=mxfp4",
             "cyrillic": "draftд_quantization=mxfp4",
-            "combining mark": "draftä_quantization=mxfp4",
             "leading non-ascii": "üdraft_quantization=mxfp4",
+            # U+0308 COMBINING DIAERESIS: category Mn, excluded by \\w, but a
+            # valid identifier continuation.
+            "decomposed combining diaeresis": "draft\u0308_quantization=mxfp4",
+            "decomposed combining acute": "draft\u0301_quantization=mxfp4",
+            # U+203F UNDERTIE: category Pc, excluded by \\w, also a valid
+            # identifier continuation.
+            "connector undertie": "draft\u203fquantization=mxfp4",
+            "connector before the marker": "quantization\u203fdraft_x=mxfp4",
         }
         for name, line in cases.items():
             with self.subTest(case=name):
@@ -548,6 +560,25 @@ class TestDraftScopeIsEnforced(EvidenceCase):
                 result = run_checker(f"INFO [x.py:1] {line}\n", "--contract", path)
                 self.assertEqual(result.returncode, 1, f"{line} was accepted")
                 self.assertIn("no DRAFT-SCOPED", result.stdout)
+
+    def test_genuine_separators_still_delimit_a_marker(self):
+        """The rule must not become so strict that real markers stop matching."""
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("checker_mod", CHECKER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        contains = module._marker_finder(["draft"])
+
+        for text in ("DSpark draft quantization: ", "draft=", "(draft)", "draft",
+                     "[draft] ", "a draft, ", "draft\tvalue", "x-draft-y"):
+            with self.subTest(accept=text):
+                self.assertTrue(contains(text), f"{text!r} should contain a marker")
+
+        for text in ("drafté_q", "draft\u0308_q", "draft\u203fq", "redraft_config",
+                     "draftsman", "1draft", "draft9"):
+            with self.subTest(reject=text):
+                self.assertFalse(contains(text), f"{text!r} must not count")
 
     def test_a_genuine_bounded_marker_still_matches(self):
         log = "INFO [x.py:1] DSpark draft quantization: mxfp4\n"

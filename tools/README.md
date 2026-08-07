@@ -104,9 +104,17 @@ The marker vocabulary is fixed: `draft`, `dspark`, `speculative`, `speculator`.
 A contract may NARROW that set — the shipped ones use `dspark` and `draft` — but
 may not widen it, and an unapproved value is a usage error. Otherwise an
 override could nominate a field name such as `quantization` as its own
-"marker", and a target-only line would satisfy the draft check. Markers match as
-bounded tokens, so `draft` is not satisfied inside `redraft_config` or
-`draftsman_quantization`. Both
+"marker", and a target-only line would satisfy the draft check. Markers match as whole
+tokens, so `draft` is not satisfied inside `redraft_config` or
+`draftsman_quantization`.
+
+That boundary is decided by Python identifier semantics, not by a regex class.
+`\w` excludes combining marks and connector punctuation other than `_`, yet
+both continue an identifier — `drafẗ_quantization` and `draft‿quantization` are
+valid names, and a `\w` boundary would call the marker bounded in each. A
+neighbouring character disqualifies the match when appending it to a valid
+identifier keeps it valid; genuine separators (space, punctuation, string
+edges) do not. Both
 halves are load-bearing, and the second was learned the hard way:
 
 - Without the paren rule, a `dspark` anchor reads past `SpeculativeConfig(...)`

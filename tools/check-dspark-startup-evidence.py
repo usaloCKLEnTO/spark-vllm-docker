@@ -71,19 +71,42 @@ PREFIX = "dspark-startup-evidence"
 APPROVED_DRAFT_SCOPE_MARKERS = ("draft", "dspark", "speculative", "speculator")
 
 
-def _marker_matcher(markers):
-    r"""Match markers as bounded tokens, never as substrings.
+def _is_identifier_continuation(char: str) -> bool:
+    """True when `char` may continue a Python identifier.
 
-    `draft` must not be satisfied inside `redraft_config` or `draftsman`, so the
-    token is delimited by a non-word character (or a string edge) on both sides.
+    Regex boundaries are the wrong tool here. `\\w` excludes combining marks
+    (Mn) and connector punctuation (Pc) other than `_`, yet both continue an
+    identifier -- `drafẗ_quantization` and `draft‿quantization` are valid
+    names. A `\\w` boundary therefore looked satisfied while the marker was
+    still embedded in a larger identifier. Asking whether appending the
+    character keeps a valid identifier valid uses the same rule Python does,
+    and needs no category table of our own.
+    """
+    return ("a" + char).isidentifier()
 
-    The boundary is `\w`, which under Python's default Unicode semantics covers
-    non-ASCII identifier characters. An explicit ASCII class would not: `é` sits
-    outside `[0-9A-Za-z_]`, so `drafté_quantization` would satisfy an ASCII
-    lookaround while still embedding the marker in a larger identifier.
+
+def _marker_finder(markers):
+    """Build a predicate: does the text contain a marker as a WHOLE token?
+
+    Candidate occurrences are located case-insensitively, then accepted only
+    when neither neighbour continues an identifier. Genuine separators --
+    space, punctuation, string edges -- do not, so real markers still match.
     """
     alternation = "|".join(re.escape(m) for m in sorted(markers, key=len, reverse=True))
-    return re.compile(rf"(?<!\w)(?:{alternation})(?!\w)", re.I)
+    pattern = re.compile(f"(?:{alternation})", re.I)
+
+    def contains_marker(text: str) -> bool:
+        for match in pattern.finditer(text):
+            start, end = match.span()
+            if start and _is_identifier_continuation(text[start - 1]):
+                continue
+            if end < len(text) and _is_identifier_continuation(text[end]):
+                continue
+            return True
+        return False
+
+    return contains_marker
+
 
 DEFAULT_CONTRACT: dict = {
     # Lines that report the RESOLVED draft/speculative quantization. The
@@ -416,7 +439,7 @@ def check_draft_quantization(lines: list[str], contract: dict, patterns: list) -
     native = {v.lower() for v in contract["native_draft_quant"]}
     inherited = {v.lower() for v in contract["target_inherited_quant"]}
     markers = [m.lower() for m in contract["draft_scope_markers"]]
-    marker_re = _marker_matcher(markers)
+    contains_marker = _marker_finder(markers)
 
     observed: list[dict] = []
     for line in lines:
@@ -436,7 +459,7 @@ def check_draft_quantization(lines: list[str], contract: dict, patterns: list) -
             # The value must be reached THROUGH a draft-scope marker. A field
             # the engine prints about the target is not evidence about the
             # draft, however native its value looks.
-            if not marker_re.search(span):
+            if not contains_marker(span):
                 continue
             # An optional capture group matches while capturing nothing; that
             # is not a reported value, so it must not count as one.
