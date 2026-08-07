@@ -104,6 +104,23 @@ def expected_method_source() -> str:
     return source[source.index(marker) :].strip("\n")
 
 
+def _is_self_call(node: ast.AST, name: str) -> bool:
+    """A call of the form ``self.<name>(...)``, receiver included.
+
+    Matching on the attribute alone would let another object's method stand in
+    for ours: `other._finalize_moe()` immediately before the report would
+    satisfy the adjacency rule while the REAL finalization still ran
+    afterwards, so the report would describe half-built layers.
+    """
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == name
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "self"
+    )
+
+
 def _target_class(tree: ast.Module) -> ast.ClassDef | None:
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef) and any(
@@ -166,9 +183,7 @@ def inspect(text: str) -> tuple[str, str]:
     calls = [
         node
         for node in ast.walk(load_weights)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == METHOD_NAME
+        if _is_self_call(node, METHOD_NAME)
     ]
     if len(calls) != 1:
         return PARTIAL, f"{len(calls)} calls inside load_weights (expected 1)"
@@ -179,12 +194,7 @@ def inspect(text: str) -> tuple[str, str]:
     # somewhere in load_weights satisfies neither.
     def _self_call_index(name: str) -> int | None:
         for index, stmt in enumerate(load_weights.body):
-            if (
-                isinstance(stmt, ast.Expr)
-                and isinstance(stmt.value, ast.Call)
-                and isinstance(stmt.value.func, ast.Attribute)
-                and stmt.value.func.attr == name
-            ):
+            if isinstance(stmt, ast.Expr) and _is_self_call(stmt.value, name):
                 return index
         return None
 

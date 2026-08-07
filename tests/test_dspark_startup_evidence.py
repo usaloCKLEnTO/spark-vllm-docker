@@ -554,6 +554,68 @@ class TestMalformedContractsAreUsageErrors(EvidenceCase):
                 self.assertNotIn("Traceback", result.stderr)
 
 
+class TestOptionalCaptureGroupsFailUnderControl(EvidenceCase):
+    """A group that matches while capturing nothing must not raise.
+
+    `(?P<value>x)?` satisfies the "has a value group" validation, then hands
+    the checks a None. Every capture site has to treat that as absent evidence
+    and fail on the documented path, never with a traceback.
+    """
+
+    STAGE_LINES = (
+        "DSpark draft stage mtp.0 routed_experts quantization: method=X\n"
+        "DSpark draft stage mtp.0 shared_experts quantization: method=Y\n"
+    )
+
+    def assertControlledFailure(self, result, naming):
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(naming, result.stdout + result.stderr)
+
+    def test_an_optional_per_stage_capture_is_missing_evidence_not_a_crash(self):
+        path = write_json_contract(
+            self,
+            {
+                "per_stage_method": {
+                    "pattern": (
+                        r"DSpark draft stage {stage} {family}_experts "
+                        r"quantization:(?P<value>Mxfp4MoEMethod)?"
+                    ),
+                    "native_family": "routed",
+                },
+            },
+        )
+        result = run_checker(self.STAGE_LINES, "--contract", path)
+        self.assertControlledFailure(result, "mtp.0:routed_method")
+        self.assertIn("captured no method", result.stdout)
+
+    def test_an_optional_draft_quant_capture_is_missing_evidence(self):
+        path = write_json_contract(
+            self,
+            {"draft_quant_patterns": [r"DSpark draft[^\n]*?method=(?P<value>never)?"]},
+        )
+        result = run_checker(self.STAGE_LINES, "--contract", path)
+        self.assertControlledFailure(result, "draft_quantization")
+
+    def test_an_optional_param_count_capture_is_missing_evidence(self):
+        path = write_json_contract(
+            self,
+            {
+                "mtp_stages": [],
+                "draft_param_count": {
+                    "pattern": r"DSpark draft model loaded:(?P<value>\d+)?",
+                    "expected": 97,
+                },
+            },
+        )
+        result = run_checker(
+            "INFO [dspark.py:542] DSpark draft model loaded: no idea params\n",
+            "--contract",
+            path,
+        )
+        self.assertControlledFailure(result, "draft_param_count")
+
+
 class TestShippedContractsStayFailClosed(EvidenceCase):
     """The committed 0731 contracts must not degrade into rubber stamps."""
 

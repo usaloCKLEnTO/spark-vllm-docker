@@ -372,6 +372,10 @@ def check_draft_quantization(lines: list[str], contract: dict, patterns: list) -
             # draft, however native its value looks.
             if not any(marker in span.lower() for marker in markers):
                 continue
+            # An optional capture group matches while capturing nothing; that
+            # is not a reported value, so it must not count as one.
+            if not match.group("value"):
+                continue
             observed.append({"value": match.group("value"), "line": line.strip()})
             break
 
@@ -498,8 +502,14 @@ def check_draft_param_count(lines: list[str], contract: dict) -> list:
     observed = []
     for line in lines:
         match = compiled.search(line)
-        if match:
-            observed.append({"value": int(match.group("value")), "line": line.strip()})
+        if not match:
+            continue
+        captured = match.group("value")
+        # Optional/empty capture, or a group that admits non-digits: neither is
+        # a reported total, and neither may raise out of here.
+        if not captured or not captured.isdigit():
+            continue
+        observed.append({"value": int(captured), "line": line.strip()})
 
     if not observed:
         return [
@@ -559,12 +569,36 @@ def check_per_stage_method(lines: list[str], contract: dict) -> list:
                 .replace("{family}", re.escape(family))
             )
             values = []
+            empty_captures = 0
             for line in lines:
                 match = pattern.search(line)
-                if match:
-                    values.append(match.group("value"))
+                if not match:
+                    continue
+                captured = match.group("value")
+                # An optional or zero-width capture group matches while
+                # capturing nothing. That is a line with no method on it, not a
+                # resolved method -- count it as missing rather than letting a
+                # None reach the comparisons below.
+                if not captured:
+                    empty_captures += 1
+                    continue
+                values.append(captured)
 
             name = f"{stage}:{family}_method"
+            if not values and empty_captures:
+                results.append(
+                    {
+                        "name": name,
+                        "ok": False,
+                        "reason": (
+                            f"{stage} matched {empty_captures} {family} line(s) that "
+                            "captured no method; the pattern's (?P<value>...) group "
+                            "is optional or can match empty"
+                        ),
+                        "observed": [],
+                    }
+                )
+                continue
             if not values:
                 results.append(
                     {

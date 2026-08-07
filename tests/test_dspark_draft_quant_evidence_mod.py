@@ -476,6 +476,43 @@ class TestPatcherPostState(unittest.TestCase):
         self.assertIn("PARTIAL", check.stdout)
         self.assertIn("immediately after", check.stderr)
 
+    def test_another_objects_finalize_moe_does_not_satisfy_adjacency(self):
+        """`other._finalize_moe()` must not stand in for `self._finalize_moe()`.
+
+        Matching the attribute alone would let a foreign call satisfy the
+        adjacency rule while the REAL finalization still ran afterwards -- so
+        the report would describe half-built layers and still read as applied.
+        """
+        self.run_patcher()
+        text = self.target.read_text()
+        spoofed = text.replace(
+            "        self._finalize_moe()\n        self._log_draft_quant_evidence()\n",
+            "        other._finalize_moe()\n"
+            "        self._log_draft_quant_evidence()\n"
+            "        self._finalize_moe()\n",
+            1,
+        )
+        self.assertNotEqual(spoofed, text)
+        self.target.write_text(spoofed)
+        check = self.run_patcher("--check")
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("PARTIAL", check.stdout)
+        self.assertIn("immediately after", check.stderr)
+
+    def test_the_report_call_on_another_object_is_not_counted_as_ours(self):
+        self.run_patcher()
+        text = self.target.read_text()
+        self.target.write_text(
+            text.replace(
+                "        self._log_draft_quant_evidence()\n",
+                "        other._log_draft_quant_evidence()\n",
+                1,
+            )
+        )
+        check = self.run_patcher("--check")
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("PARTIAL", check.stdout)
+
     def test_the_call_moved_after_the_summary_is_PARTIAL(self):
         self.run_patcher()
         text = self.target.read_text()
