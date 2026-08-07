@@ -48,12 +48,13 @@ jobs:
     - name: Make scripts executable
       run: |
         chmod +x run-recipe.py run-recipe.sh launch-cluster.sh
-        chmod +x tests/test_recipes.sh tests/test_launch_cluster_image_sync.sh
+        chmod +x tests/test_recipes.sh tests/test_launch_cluster_image_sync.sh tests/test_launch_memlock_ulimit.sh
     
     - name: Run recipe integration tests
       run: |
         ./tests/test_recipes.sh -v
         ./tests/test_launch_cluster_image_sync.sh
+        ./tests/test_launch_memlock_ulimit.sh
 
     - name: Run DSpark startup evidence gate tests
       run: |
