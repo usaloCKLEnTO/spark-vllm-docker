@@ -455,6 +455,7 @@ def generate_launch_script(
         max_model_len: Maximum sequence length
         max_num_batched_tokens: Scheduler token budget per engine iteration
         max_num_seqs: Maximum concurrent sequences
+        kv_cache_dtype: KV-cache storage dtype
         (custom variables can be added via recipe defaults)
 
     OVERRIDE VS EXTRA ARGS:
@@ -798,6 +799,12 @@ Examples:
         type=int,
         dest="max_num_seqs",
         help="Override the maximum number of concurrent sequences",
+    )
+    override_group.add_argument(
+        "--kv-cache-dtype",
+        type=str,
+        dest="kv_cache_dtype",
+        help="Override the KV-cache storage dtype",
     )
 
     # Launch options (passed to launch-cluster.sh)
@@ -1279,6 +1286,7 @@ Examples:
         "max_model_len",
         "max_num_batched_tokens",
         "max_num_seqs",
+        "kv_cache_dtype",
     ]:
         value = getattr(args, key, None)
         if value is not None:
@@ -1300,6 +1308,7 @@ Examples:
             "--max-model-len": "max_model_len",
             "--max-num-batched-tokens": "max_num_batched_tokens",
             "--max-num-seqs": "max_num_seqs",
+            "--kv-cache-dtype": "kv_cache_dtype",
         }
         for i, arg in enumerate(extra_args):
             # Check both exact flag and =value syntax

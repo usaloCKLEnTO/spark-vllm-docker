@@ -34,6 +34,7 @@ defaults:
   block_size: 256
   max_num_seqs: 8
   max_num_batched_tokens: 8192
+  kv_cache_dtype: fp8
   max_cudagraph_capture_size: 64
   num_speculative_tokens: 5
 
@@ -59,7 +60,7 @@ command: |
       --port {port} \
       --trust-remote-code \
       --tensor-parallel-size {tensor_parallel} \
-      --kv-cache-dtype fp8 \
+      --kv-cache-dtype {kv_cache_dtype} \
       --block-size {block_size} \
       --max-model-len {max_model_len} \
       --max-num-seqs {max_num_seqs} \
