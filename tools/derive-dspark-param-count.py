@@ -38,6 +38,7 @@ import json
 import re
 import struct
 import sys
+from pathlib import Path
 
 HEAD_PREFIXES = (
     "norm.",
@@ -172,6 +173,9 @@ def main(argv: list[str] | None = None) -> int:
         }
 
     result = {
+        # HF snapshot dirs are named for the revision, so the fixture this
+        # produces is tied to the exact checkpoint it was derived from.
+        "model_revision": Path(args.snapshot.rstrip("/")).name,
         "checkpoint_mtp_tensors": len(names),
         "silently_skipped_routed_weights": skipped,
         "expected_param_count": len(healthy),

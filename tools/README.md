@@ -86,6 +86,22 @@ An override cannot weaken the gate into a no-op: an empty `expert_families` or
 `(?P<value>…)` group, or an emptied `mtp_stages` with no `draft_param_count` to
 replace it, is a usage error — not a pass.
 
+### Draft-scoping is enforced, not assumed
+
+A quantization match only counts as the draft's when it reaches its value
+through a `draft_scope_markers` token (`draft`, `dspark`, `speculative`,
+`speculator`) **without** leaving the parenthesised group it started in. Both
+halves are load-bearing, and the second was learned the hard way:
+
+- Without the paren rule, a `dspark` anchor reads past `SpeculativeConfig(...)`
+  into the target's `quantization=` field.
+- Without the marker rule, anchoring directly on `quantization=` shortens the
+  span past the paren and reads that same target field anyway.
+
+Either way the gate would report a value it never read as the draft's. Both are
+refused, and emptying `draft_scope_markers` is a usage error rather than a way
+around it.
+
 ### The shipped 0731 contracts
 
 The candidate build (`v0.1.dev19023+g30038602b`, B12X sparkinfer) does not use
@@ -108,8 +124,16 @@ ssh <peer>   'docker logs vllm_node 2>&1' | \
 
 The worker contract is not a relaxed copy: a peer log has no engine config in
 it, so the engine contract fails against one *correctly* rather than passing on
-a subset. Every clause a worker can evidence is still required there, the
-coverage total is still exact, and every veto still applies.
+a subset. Each TP rank loads its own draft and reports its own per-stage
+quantization and parameter total, so every DSpark clause is asserted in full on
+both nodes.
+
+**Both contracts require `mods/dspark-draft-quant-evidence`.** A stock 0731
+image resolves the draft's quantization without logging it, so against one the
+contracts fail on `draft_quantization` and `required:draft_quant_reported`.
+That is the correct result, not a gap to paper over — the draft's path is
+genuinely unproven on an uninstrumented image, and the engine's own
+`quantization=` field is the target's, not the draft's.
 
 ## `derive-dspark-param-count.py`
 

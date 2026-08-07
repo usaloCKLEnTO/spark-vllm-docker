@@ -36,10 +36,21 @@ without touching this script -- see tools/README.md.
 
 A runtime need not word its evidence the way the default contract guesses. When
 it does not, retarget the contract; the gate stays fail-closed either way. The
-observed 0731 candidate is covered by `dspark-evidence-0731.yaml`, whose
-`draft_param_count` carries the per-stage expert coverage that this build's log
-reports only as a total -- see tools/derive-dspark-param-count.py for how that
-number is derived from the checkpoint, and never hand-pick it.
+observed 0731 candidate is covered by two contracts, because a TP peer's log
+carries no engine config:
+
+    dspark-evidence-0731-engine.yaml   APIServer/EngineCore node
+    dspark-evidence-0731-worker.yaml   Worker_TP<n> peer
+
+Their `draft_param_count` carries the per-stage expert coverage that this build
+reports only as a total. Derive that number with
+tools/derive-dspark-param-count.py against the checkpoint; never hand-pick it,
+and never copy it between contracts by hand -- tests/fixtures pins it.
+
+Draft-scoping is enforced, not assumed: a quantization match must reach its
+value through a `draft_scope_markers` token without leaving the parenthesised
+group it started in. A field the engine prints about the TARGET can therefore
+never satisfy the draft check, however native its value looks.
 """
 
 from __future__ import annotations
@@ -63,6 +74,11 @@ DEFAULT_CONTRACT: dict = {
         r"(?i)\bdspark\b[^\n]*?\bquant(?:ization)?[\"'\]}\s]*[:=]\s*"
         r"[\"']?(?P<value>[A-Za-z0-9_.+-]+)",
     ],
+    # A quantization match only counts as the DRAFT's when one of these
+    # appears between the start of the match and the captured value. Without
+    # it, a bare `quantization=` pattern would report the TARGET's field as the
+    # draft's -- the gate would pass having never read draft-scoped evidence.
+    "draft_scope_markers": ["draft", "dspark", "speculative", "speculator"],
     # The checkpoint's own draft path. Anything else is not the intended path.
     "native_draft_quant": ["mxfp4", "fp8"],
     # The target's path. Seeing any of these on the draft IS defect (2).
@@ -129,7 +145,86 @@ def load_contract(path: Path | None) -> dict:
             f"expected any of {', '.join(sorted(CONTRACT_KEYS))}"
         )
     contract.update(override)
+    validate_types(contract, path)
     return contract
+
+
+# key -> ("list-of-str" | "map-of-str" | "count" ), checked before any regex is
+# compiled so a malformed contract is a documented exit 2, never a traceback.
+_TYPE_RULES = {
+    "draft_quant_patterns": "list-of-str",
+    "draft_scope_markers": "list-of-str",
+    "native_draft_quant": "list-of-str",
+    "target_inherited_quant": "list-of-str",
+    "mtp_stages": "list-of-str",
+    "expert_families": "map-of-str",
+    "required_evidence": "map-of-str",
+    "forbidden_evidence": "map-of-str",
+    "draft_param_count": "count",
+}
+
+
+def validate_types(contract: dict, path: Path | None) -> None:
+    """Every container and value must have the shape the checks assume."""
+    where = f"contract {path}" if path is not None else "the built-in contract"
+    for key, rule in _TYPE_RULES.items():
+        value = contract[key]
+        if rule == "list-of-str":
+            if not isinstance(value, list):
+                raise ContractError(f"{where}: {key} must be a list, got {type(value).__name__}")
+            for item in value:
+                if not isinstance(item, str):
+                    raise ContractError(
+                        f"{where}: every {key} entry must be a string, got "
+                        f"{type(item).__name__} ({item!r})"
+                    )
+        elif rule == "map-of-str":
+            if not isinstance(value, dict):
+                raise ContractError(f"{where}: {key} must be a mapping, got {type(value).__name__}")
+            for name, pattern in value.items():
+                if not isinstance(name, str) or not isinstance(pattern, str):
+                    raise ContractError(
+                        f"{where}: {key} must map string names to string patterns; "
+                        f"got {name!r}: {pattern!r}"
+                    )
+        elif rule == "count":
+            if value is None:
+                continue
+            if not isinstance(value, dict):
+                raise ContractError(
+                    f"{where}: draft_param_count must be a mapping or null, got "
+                    f"{type(value).__name__}"
+                )
+            missing = {"pattern", "expected"} - set(value)
+            if missing:
+                raise ContractError(
+                    f"{where}: draft_param_count is missing "
+                    f"{', '.join(sorted(missing))}"
+                )
+            if not isinstance(value["pattern"], str):
+                raise ContractError(
+                    f"{where}: draft_param_count.pattern must be a string, got "
+                    f"{type(value['pattern']).__name__}"
+                )
+            # bool is an int subclass; a True here is a mistake, not a count.
+            if isinstance(value["expected"], bool) or not isinstance(
+                value["expected"], int
+            ):
+                raise ContractError(
+                    f"{where}: draft_param_count.expected must be an integer, got "
+                    f"{type(value['expected']).__name__} ({value['expected']!r})"
+                )
+            if value["expected"] < 1:
+                raise ContractError(
+                    f"{where}: draft_param_count.expected must be positive, got "
+                    f"{value['expected']}"
+                )
+
+    if not contract["draft_scope_markers"]:
+        raise ContractError(
+            f"{where}: draft_scope_markers is empty; any quantization field would "
+            "then count as the draft's"
+        )
 
 
 def compile_patterns(contract: dict) -> tuple[list, dict]:
@@ -157,10 +252,6 @@ def compile_patterns(contract: dict) -> tuple[list, dict]:
 
     count = contract["draft_param_count"]
     if count is not None:
-        if not isinstance(count, dict) or {"pattern", "expected"} - set(count):
-            raise ContractError(
-                "draft_param_count must be a mapping with 'pattern' and 'expected'"
-            )
         try:
             compiled = re.compile(count["pattern"])
         except re.error as exc:
@@ -185,6 +276,7 @@ def check_draft_quantization(lines: list[str], contract: dict, patterns: list) -
     """Defect (2): the draft must resolve to its native path, not the target's."""
     native = {v.lower() for v in contract["native_draft_quant"]}
     inherited = {v.lower() for v in contract["target_inherited_quant"]}
+    markers = [m.lower() for m in contract["draft_scope_markers"]]
 
     observed: list[dict] = []
     for line in lines:
@@ -201,6 +293,11 @@ def check_draft_quantization(lines: list[str], contract: dict, patterns: list) -
             span = line[match.start() : match.start("value")]
             if ")" in span:
                 continue
+            # The value must be reached THROUGH a draft-scope marker. A field
+            # the engine prints about the target is not evidence about the
+            # draft, however native its value looks.
+            if not any(marker in span.lower() for marker in markers):
+                continue
             observed.append({"value": match.group("value"), "line": line.strip()})
             break
 
@@ -208,7 +305,10 @@ def check_draft_quantization(lines: list[str], contract: dict, patterns: list) -
         return {
             "name": "draft_quantization",
             "ok": False,
-            "reason": "no resolved draft quantization reported in the log at all",
+            "reason": (
+                "no DRAFT-SCOPED resolved quantization reported in the log at all "
+                f"(a match must reach its value through one of: {', '.join(markers)})"
+            ),
             "observed": [],
         }
 

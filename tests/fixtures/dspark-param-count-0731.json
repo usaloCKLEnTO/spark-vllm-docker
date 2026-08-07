@@ -1,0 +1,22 @@
+{
+  "checkpoint_mtp_tensors": 4705,
+  "counterfactual_missing_routed_mapping": 85,
+  "counterfactual_missing_shared_w1w3": 91,
+  "expected_param_count": 97,
+  "model_revision": "9e165c30e2704aec5d9d593cce3eebd58bbef1cb",
+  "per_stage_expert_params": {
+    "mtp.0": {
+      "routed": 4,
+      "shared": 4
+    },
+    "mtp.1": {
+      "routed": 4,
+      "shared": 4
+    },
+    "mtp.2": {
+      "routed": 4,
+      "shared": 4
+    }
+  },
+  "silently_skipped_routed_weights": 0
+}

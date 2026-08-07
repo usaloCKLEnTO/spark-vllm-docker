@@ -280,7 +280,7 @@ class TestSingleLineConfigDumpAttribution(EvidenceCase):
         result = run_checker(log)
         self.assertEqual(result.returncode, 1)
         self.assertIn("draft_quantization", result.stdout + result.stderr)
-        self.assertIn("no resolved draft quantization", result.stdout)
+        self.assertIn("no DRAFT-SCOPED", result.stdout)
 
     def test_a_target_nvfp4_field_does_not_taint_a_real_draft_line(self):
         """The converse: a genuine draft line still decides the check."""
@@ -288,8 +288,13 @@ class TestSingleLineConfigDumpAttribution(EvidenceCase):
         result = run_checker(log)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_a_field_anchored_pattern_still_reads_the_same_line(self):
-        """Anchoring on the field itself is how a contract reads this shape."""
+    def test_anchoring_on_the_field_itself_does_not_rescue_a_target_value(self):
+        """Retargeting the pattern must not be a way around draft-scoping.
+
+        Anchoring directly on `quantization=` was the first attempt at reading
+        this line. It shortens the span past the closing paren, but the value
+        is still a TARGET field -- so `draft_scope_markers` refuses it too.
+        """
         path = write_json_contract(
             self,
             {
@@ -299,8 +304,8 @@ class TestSingleLineConfigDumpAttribution(EvidenceCase):
         )
         log = self.CONFIG_DUMP.format(quant="deepseek_v4_fp8") + "\n"
         result = run_checker(log, "--contract", path)
-        self.assertIn("deepseek_v4_fp8", result.stdout)
-        self.assertNotIn("no resolved draft quantization", result.stdout)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no DRAFT-SCOPED", result.stdout)
 
 
 def write_json_contract(case, payload):
@@ -416,6 +421,108 @@ class TestRequiredAndForbiddenEvidence(EvidenceCase):
         self.assertEqual(result.returncode, 1)
 
 
+class TestDraftScopeIsEnforced(EvidenceCase):
+    """A field the engine prints about the TARGET is never the draft's.
+
+    This is the finding that made the first contract inadmissible: it anchored
+    on the engine's bare `quantization=` field, which sits OUTSIDE
+    `SpeculativeConfig(...)`. The value looked native, so the gate passed --
+    having never read draft-scoped evidence at all.
+    """
+
+    ENGINE_LINE = (
+        "INFO [core.py:116] Initializing a V1 LLM engine with config: "
+        "model='/snap', speculative_config=SpeculativeConfig(method='dspark', "
+        "num_spec_tokens=5), quantization=deepseek_v4_fp8, seed=0"
+    )
+
+    def test_a_bare_quantization_anchor_cannot_satisfy_the_draft_check(self):
+        path = write_json_contract(
+            self,
+            {
+                "draft_quant_patterns": [r"\bquantization=(?P<value>[A-Za-z0-9_.+-]+)"],
+                "native_draft_quant": ["deepseek_v4_fp8"],
+            },
+        )
+        result = run_checker(self.ENGINE_LINE + "\n" + build_log(), "--contract", path)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no DRAFT-SCOPED", result.stdout)
+
+    def test_a_draft_scoped_anchor_on_the_same_value_is_accepted(self):
+        instrumented = (
+            "INFO [dspark_evidence] DSpark draft stage mtp.0 routed_experts "
+            "quantization: method=Mxfp4MoEMethod expert_dtype=fp4\n"
+        )
+        path = write_json_contract(
+            self,
+            {
+                "draft_quant_patterns": [
+                    r"DSpark draft stage \S+ routed_experts quantization:"
+                    r"[^\n]*?\bmethod=(?P<value>[A-Za-z0-9_.]+)"
+                ],
+                "native_draft_quant": ["Mxfp4MoEMethod"],
+            },
+        )
+        result = run_checker(
+            self.ENGINE_LINE + "\n" + instrumented + build_log(), "--contract", path
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_emptying_the_scope_markers_is_a_usage_error(self):
+        path = write_json_contract(self, {"draft_scope_markers": []})
+        result = run_checker(build_log(), "--contract", path)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("draft_scope_markers is empty", result.stderr)
+
+
+class TestMalformedContractsAreUsageErrors(EvidenceCase):
+    """A contract that cannot be used must exit 2, never traceback or exit 1."""
+
+    CASES = {
+        "list-not-list": {"native_draft_quant": "mxfp4"},
+        "list-of-nonstr": {"native_draft_quant": ["mxfp4", 4]},
+        "markers-not-list": {"draft_scope_markers": {"a": "b"}},
+        "stages-not-list": {"mtp_stages": "mtp.0"},
+        "families-not-map": {"expert_families": ["routed"]},
+        "families-nonstr-value": {"expert_families": {"routed": 5}},
+        "required-not-map": {"required_evidence": ["a"]},
+        "forbidden-nonstr-value": {"forbidden_evidence": {"a": None}},
+        "patterns-not-list": {"draft_quant_patterns": "(?P<value>x)"},
+        "count-not-map": {"mtp_stages": [], "draft_param_count": 97},
+        "count-missing-expected": {"mtp_stages": [], "draft_param_count": {"pattern": "(?P<value>\\d+)"}},
+        "count-expected-not-int": {
+            "mtp_stages": [],
+            "draft_param_count": {"pattern": "(?P<value>\\d+)", "expected": "97"},
+        },
+        "count-expected-bool": {
+            "mtp_stages": [],
+            "draft_param_count": {"pattern": "(?P<value>\\d+)", "expected": True},
+        },
+        "count-expected-zero": {
+            "mtp_stages": [],
+            "draft_param_count": {"pattern": "(?P<value>\\d+)", "expected": 0},
+        },
+        "count-pattern-not-str": {
+            "mtp_stages": [],
+            "draft_param_count": {"pattern": 5, "expected": 97},
+        },
+    }
+
+    def test_every_malformed_contract_is_exit_2_with_a_message(self):
+        for name, payload in self.CASES.items():
+            with self.subTest(case=name):
+                path = write_json_contract(self, payload)
+                result = run_checker(build_log(), "--contract", path)
+                self.assertEqual(
+                    result.returncode,
+                    2,
+                    f"{name}: expected usage error, got {result.returncode}\n"
+                    f"{result.stdout}{result.stderr}",
+                )
+                self.assertIn("[dspark-startup-evidence ERROR]", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+
 class TestShippedContractsStayFailClosed(EvidenceCase):
     """The committed 0731 contracts must not degrade into rubber stamps."""
 
@@ -423,6 +530,8 @@ class TestShippedContractsStayFailClosed(EvidenceCase):
         PROJECT_DIR / "tools/dspark-evidence-0731-engine.yaml",
         PROJECT_DIR / "tools/dspark-evidence-0731-worker.yaml",
     )
+    FIXTURE = PROJECT_DIR / "tests/fixtures/dspark-param-count-0731.json"
+    MOD = PROJECT_DIR / "mods/dspark-draft-quant-evidence"
 
     def setUp(self):
         try:
@@ -450,15 +559,106 @@ class TestShippedContractsStayFailClosed(EvidenceCase):
                 result = run_checker(quiet, "--contract", str(contract))
                 self.assertEqual(result.returncode, 1)
 
-    def test_each_shipped_contract_pins_the_derived_param_count(self):
-        """`expected` is derived by tools/derive-dspark-param-count.py, not chosen."""
+    def test_each_shipped_contract_refuses_a_STOCK_uninstrumented_log(self):
+        """The whole point: an uninstrumented image cannot evidence the draft.
+
+        This is the shape of the real candidate log before the mod: DSpark is
+        clearly running and the draft clearly loaded, but nothing anywhere
+        states the DRAFT's resolved quantization.
+        """
+        stock = (
+            "INFO [config.py:775] Detected quantization_config.scale_fmt=ue8m0; "
+            "enabling UE8M0 for DeepGEMM.\n"
+            "INFO [core.py:116] config: speculative_config=SpeculativeConfig("
+            "method='dspark', num_spec_tokens=5), quantization=deepseek_v4_fp8\n"
+            "(Worker_TP0) INFO [quant_config.py:75] DeepSeek V4 expert_dtype "
+            "resolved to 'fp4'\n"
+            "(Worker_TP0) INFO [mxfp4.py:1834] Using B12xExperts\n"
+            "(Worker_TP0) WARNING [b12x_moe.py:810] B12X MoE force-A8 enabled: "
+            "using quant_mode=w4a8_mx for E8M0 FP4 weights.\n"
+            "(Worker_TP0) INFO [dspark.py:542] DSpark draft model loaded: 97 params\n"
+            "(Worker_TP0) INFO [speculator.py:188] Capturing model for DSpark "
+            "speculator...\n"
+        )
+        for contract in self.CONTRACTS:
+            with self.subTest(contract=contract.name):
+                result = run_checker(stock, "--contract", str(contract))
+                self.assertEqual(
+                    result.returncode,
+                    1,
+                    "a shipped contract accepted a log with no draft-scoped "
+                    "quantization evidence",
+                )
+                self.assertIn("draft_quantization", result.stdout + result.stderr)
+
+    def test_the_instrumentation_mod_the_contracts_require_exists(self):
+        self.assertTrue((self.MOD / "run.sh").is_file(), f"{self.MOD}/run.sh missing")
+        self.assertTrue(
+            (self.MOD / "patch_draft_quant_evidence.py").is_file(),
+            "instrumentation patcher missing",
+        )
+
+    def test_each_shipped_contract_matches_the_derived_fixture(self):
+        """`expected` is derived, and the two contracts cannot drift apart."""
         import yaml
+
+        fixture = json.loads(self.FIXTURE.read_text())
+        derived = fixture["expected_param_count"]
+        # The number is only usable if a defect would change it.
+        self.assertNotEqual(derived, fixture["counterfactual_missing_shared_w1w3"])
+        self.assertNotEqual(derived, fixture["counterfactual_missing_routed_mapping"])
+        self.assertEqual(fixture["silently_skipped_routed_weights"], 0)
 
         for contract in self.CONTRACTS:
             with self.subTest(contract=contract.name):
                 spec = yaml.safe_load(contract.read_text())["draft_param_count"]
-                self.assertEqual(spec["expected"], 97)
+                self.assertEqual(
+                    spec["expected"],
+                    derived,
+                    f"{contract.name} has drifted from {self.FIXTURE.name}; "
+                    "re-run tools/derive-dspark-param-count.py",
+                )
                 self.assertIn("value", re.compile(spec["pattern"]).groupindex)
+
+    def test_the_fixture_covers_every_stage_the_contracts_assert(self):
+        import yaml
+
+        fixture = json.loads(self.FIXTURE.read_text())
+        for stage, families in fixture["per_stage_expert_params"].items():
+            with self.subTest(stage=stage):
+                self.assertGreater(families["routed"], 0)
+                self.assertGreater(families["shared"], 0)
+        engine = yaml.safe_load(self.CONTRACTS[0].read_text())
+        self.assertEqual(
+            set(engine["mtp_stages"]), set(fixture["per_stage_expert_params"])
+        )
+
+
+class TestDocumentedPathsExist(EvidenceCase):
+    """Docs must not name a contract file that was renamed or never existed."""
+
+    def referenced_names(self, text):
+        return set(re.findall(r"[\w./-]*dspark-evidence-[\w.-]+\.yaml", text))
+
+    def test_every_contract_named_in_the_checker_docstring_exists(self):
+        text = (PROJECT_DIR / "tools/check-dspark-startup-evidence.py").read_text()
+        names = self.referenced_names(text)
+        self.assertTrue(names, "the checker docstring names no contract at all")
+        for name in names:
+            with self.subTest(name=name):
+                self.assertTrue(
+                    (PROJECT_DIR / "tools" / Path(name).name).is_file(),
+                    f"docstring references {name}, which does not exist",
+                )
+
+    def test_every_contract_named_in_the_tools_readme_exists(self):
+        text = (PROJECT_DIR / "tools/README.md").read_text()
+        for name in self.referenced_names(text):
+            with self.subTest(name=name):
+                self.assertTrue(
+                    (PROJECT_DIR / "tools" / Path(name).name).is_file(),
+                    f"README references {name}, which does not exist",
+                )
 
 
 if __name__ == "__main__":

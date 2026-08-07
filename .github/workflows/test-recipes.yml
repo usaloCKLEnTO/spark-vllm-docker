@@ -9,6 +9,8 @@ on:
       - 'launch-cluster.sh'
       - 'recipes/**'
       - 'tests/**'
+      - 'tools/**'
+      - 'mods/dspark-draft-quant-evidence/**'
       - '.github/workflows/test-recipes.yml'
   pull_request:
     paths:
@@ -17,6 +19,8 @@ on:
       - 'launch-cluster.sh'
       - 'recipes/**'
       - 'tests/**'
+      - 'tools/**'
+      - 'mods/dspark-draft-quant-evidence/**'
       - '.github/workflows/test-recipes.yml'
   workflow_dispatch:
 
@@ -50,6 +54,10 @@ jobs:
       run: |
         ./tests/test_recipes.sh -v
         ./tests/test_launch_cluster_image_sync.sh
+
+    - name: Run DSpark startup evidence gate tests
+      run: |
+        python -m unittest tests.test_dspark_startup_evidence -v
     
     - name: Verify all recipes with dry-run
       run: |
