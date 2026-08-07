@@ -1657,6 +1657,13 @@ When `--non-privileged` is specified:
 
 All launch modes set Docker's open-file ulimit to `1048576`, which avoids loader failures when highly sharded models are opened in parallel by Ray workers. Override it with `VLLM_SPARK_NOFILE_LIMIT` if your host requires a different value.
 
+`launch-cluster.sh` does **not** set a memlock ulimit by default. Set
+`VLLM_SPARK_MEMLOCK_LIMIT=-1` for InfiniBand/RDMA: `--privileged` grants device
+and capability access but leaves `RLIMIT_MEMLOCK` inherited from dockerd
+(`LimitMEMLOCK`, 8 MiB by default), so without it `ibv_reg_mr` fails with
+`ENOMEM` once past that cap. Accepts `-1` (unlimited) or a positive byte count;
+leaving it unset passes no `--ulimit memlock` at all.
+
 These resource limits can be customized:
 ```bash
 ./launch-cluster.sh --non-privileged \
@@ -1677,6 +1684,7 @@ docker run -it --rm \
   --ipc=host \
   --privileged \
   --ulimit nofile=1048576:1048576 \
+  --ulimit memlock=-1:-1 \
   --name vllm_node \
   -v ~/.cache/huggingface:/root/.cache/huggingface \
   vllm-node bash
@@ -1691,7 +1699,8 @@ Inside the container, run `vllm serve ...` directly for solo inference.
 
   * `--net=host`: **Required for cluster commands.** Ray and NCCL need full access to host network interfaces.
   * `--ipc=host`: **Recommended.** Allows shared memory access for PyTorch/NCCL. As an alternative, you can set it via `--shm-size=16g`.
-  * `--privileged`: **Recommended for InfiniBand.** Grants the container access to RDMA devices (`/dev/infiniband`). As an alternative, you can pass `--ulimit memlock=-1 --ulimit stack=67108864 --device=/dev/infiniband`.
+  * `--privileged`: **Recommended for InfiniBand.** Grants the container access to RDMA devices (`/dev/infiniband`). As an alternative, you can pass `--device=/dev/infiniband --ulimit stack=67108864`. Note this covers device and capability access **only** — it is *not* a substitute for the memlock ulimit below.
+  * `--ulimit memlock=-1:-1`: **Required for InfiniBand/RDMA.** Registering pinned buffers (`ibv_reg_mr`) needs an unrestricted `RLIMIT_MEMLOCK`. `--privileged` does **not** provide one: it grants capabilities while the limit stays inherited from dockerd (`LimitMEMLOCK`, 8 MiB by default), so a privileged container still reports `Max locked memory 8388608` in `/proc/1/limits` and RDMA registration fails with `ENOMEM` past that cap. Verify with `docker exec <container> cat /proc/1/limits`.
   * `--ulimit nofile=1048576:1048576`: **Recommended for large sharded models.** Prevents `Too many open files` errors during parallel safetensors metadata loading.
 
 -----

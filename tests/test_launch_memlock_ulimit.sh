@@ -75,13 +75,44 @@ for bad_value in 0 -2 abc "-1 ; rm -rf /" "1.5" " " "1e9"; do
     fi
 done
 
-echo "=== the arg reaches BOTH resource branches ==="
-for branch in "shm-size" "ipc=host"; do
-    line="$(grep -n 'docker_resource_args=' "$LAUNCHER" | grep -- "$branch" || true)"
-    if [[ -n "$line" && "$line" == *'${memlock_ulimit_arg}'* ]]; then
-        ok "memlock arg present on the '$branch' resource branch"
+# Both resource branches are EXECUTED, not grepped: the shipped assignment line
+# is extracted by its distinguishing token and run with the variables it
+# references, and the resulting argv string is asserted. A grep would pass on a
+# line that never runs, or on one whose expansion is broken.
+build_branch() {  # build_branch <shm-size|ipc=host> <memlock value|__unset__>
+    local token="$1" value="$2" line preamble
+    line="$(grep -F 'docker_resource_args=' "$LAUNCHER" | grep -F -- "$token" | head -1)"
+    [[ -n "$line" ]] || { echo "BRANCH-NOT-FOUND"; return 2; }
+    preamble="$(extract)"
+    local setup='NOFILE_LIMIT=1048576 SHM_SIZE_GB=64 MEM_LIMIT_GB=100 MEM_SWAP_LIMIT_GB=100 PIDS_LIMIT=4096'
+    if [[ "$value" == "__unset__" ]]; then
+        bash -c "unset VLLM_SPARK_MEMLOCK_LIMIT; $preamble; $setup; ${line# *}; printf '%s' \"\$docker_resource_args\"" 2>&1
     else
-        bad "memlock arg missing from the '$branch' resource branch"
+        bash -c "export VLLM_SPARK_MEMLOCK_LIMIT='$value'; $preamble; $setup; ${line# *}; printf '%s' \"\$docker_resource_args\"" 2>&1
+    fi
+}
+
+echo "=== the ulimit reaches BOTH resource branches, by execution ==="
+for token in "shm-size" "ipc=host"; do
+    argv="$(build_branch "$token" -1)"
+    if [[ "$argv" == *"--ulimit memlock=-1:-1"* && "$argv" == *"--ulimit nofile=1048576:1048576"* ]]; then
+        ok "'$token' branch builds argv containing --ulimit memlock=-1:-1"
+    else
+        bad "'$token' branch argv missing the memlock ulimit: '$argv'"
+    fi
+
+    argv="$(build_branch "$token" 67108864)"
+    if [[ "$argv" == *"--ulimit memlock=67108864:67108864"* ]]; then
+        ok "'$token' branch carries a positive limit through to argv"
+    else
+        bad "'$token' branch argv wrong for a positive limit: '$argv'"
+    fi
+
+    argv="$(build_branch "$token" __unset__)"
+    if [[ "$argv" != *"memlock"* && "$argv" == *"--ulimit nofile="* ]]; then
+        ok "'$token' branch omits memlock entirely when unset, keeping nofile"
+    else
+        bad "'$token' branch argv should carry no memlock when unset: '$argv'"
     fi
 done
 
