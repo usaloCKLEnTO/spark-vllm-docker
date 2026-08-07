@@ -71,12 +71,14 @@ per_stage_method:
   native_family: routed
   # Asserted on the SAME line, for EVERY routed stage. A single global
   # match would let mtp.0 vouch for mtp.1 and mtp.2. Every value is
-  # boundary-anchored: `scale_block=32` must not be satisfied by 320.
+  # delimited by whitespace or end-of-line at BOTH ends, so neither 320
+  # nor a suffixed 32-evil can satisfy `scale_block=32`. A negative
+  # lookahead on word characters is not enough -- `-` is not one.
   native_field_patterns:
-    scale_kind: "\\bscale_kind=block(?![\\w.])"
-    scale_block: "\\bscale_block=32(?![\\w.])"
-    weight_dtype: "\\bweight_dtype=torch\\.uint8(?![\\w.])"
-    scale_dtype: "\\bscale_dtype=torch\\.uint8(?![\\w.])"
+    scale_kind: "(?:^|\\s)scale_kind=block(?=\\s|$)"
+    scale_block: "(?:^|\\s)scale_block=32(?=\\s|$)"
+    weight_dtype: "(?:^|\\s)weight_dtype=torch\\.uint8(?=\\s|$)"
+    scale_dtype: "(?:^|\\s)scale_dtype=torch\\.uint8(?=\\s|$)"
 
 unresolved_values:
   - UNKNOWN
@@ -102,7 +104,7 @@ forbidden_evidence:
   target_nvfp4_path: "(?i)\\bnvfp4\\b|\\bmodelopt"
   unresolved_draft_evidence: "DSpark draft stage[^\\n]*\\b(UNKNOWN|ABSENT)\\b"
   # NVFP4 block geometry on the draft's routed experts.
-  nvfp4_scale_block: "routed_experts quantization:[^\\n]*\\bscale_block=16(?![\\w.])"
+  nvfp4_scale_block: "routed_experts quantization:[^\\n]*(?:^|\\s)scale_block=16(?=\\s|$)"
   scale_mismatch: "(?i)scale[ _-]?mismatch"
   skipped_weights: "(?i)(skipping|skipped|ignoring) (\\d+ )?weight"
   unexpected_weights: "(?i)(unexpected|unused|missing) weight"

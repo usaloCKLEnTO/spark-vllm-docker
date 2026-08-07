@@ -1,13 +1,29 @@
 #!/usr/bin/env python3
-"""The reporting method injected into DSpark's model class.
+"""The reporting pass injected into DSpark's model class.
 
 Kept as real, importable source rather than a string inside the patcher, so the
 tests exercise the exact code that gets injected instead of a copy of it. The
-patcher reads the function below, indents it, and inserts it into
+patcher reads the two functions below, indents them, and inserts them into
 ``DSparkDeepseekV4ForCausalLM``.
 
-Attribute sources, all verified against the reviewed runtime class
-(``vllm/models/deepseek_v4/nvidia/dspark.py``) rather than assumed:
+TWO functions, because the evidence is destroyed by the thing it describes.
+``DeepseekV4MegaMoEExperts.finalize_weights()`` transforms the loader-side
+parameters into MegaMoE views and then drops them --
+``self.w13_weight = None; self.w13_weight_scale = None`` -- so nothing after
+``self._finalize_moe()`` can read the packing geometry. Reporting must still
+happen AFTER finalization, so that a reported stage is one that finalized
+successfully. Hence:
+
+  * ``_capture_draft_quant_evidence`` runs immediately BEFORE
+    ``self._finalize_moe()`` and snapshots the geometry as immutable strings;
+  * ``_log_draft_quant_evidence`` runs immediately AFTER it and reports that
+    snapshot.
+
+The snapshot holds formatted text only -- no tensors, no references that could
+keep freed storage alive.
+
+Attribute sources, all verified against the reviewed runtime class rather than
+assumed:
 
   * ``self.draft_model_config`` -- the DRAFT's own ``ModelConfig``; its
     ``quantization`` field is the draft's resolved quantization method.
@@ -18,51 +34,34 @@ Attribute sources, all verified against the reviewed runtime class
     from. An absent/empty ``moe_quant_algo`` is what selects the native
     ``Mxfp4MoEMethod`` over ``ModelOptNvFp4FusedMoE``, so empty is a real
     value here and is reported as ``moe_quant_algo=<none>``.
-  * ``self.model.layers[i].ffn`` -- the constructed MoE, whose ``experts`` and
-    ``shared_experts`` carry the ``quant_method`` actually selected. That class
-    name is the decisive evidence; everything else is context.
+  * ``self.model.layers[i].ffn`` -- the constructed MoE. ``shared_experts``
+    carries a ``quant_method``; the mega-MoE ``experts`` is a plain
+    ``nn.Module`` that never goes through ``get_quant_method`` and carries
+    none, so its own type is the resolved implementation and the packing
+    geometry is what pins it to MX.
 
-There is no ``self.quant_config`` on this class. Reading one produced
-``UNKNOWN`` for every context field, which both contracts forbid -- the gate
-would have failed on instrumented runs.
+There is no ``self.quant_config`` on this class.
 """
 
 from __future__ import annotations
 
+EVIDENCE_ATTR = "_dspark_quant_evidence"
 
-def _log_draft_quant_evidence(self) -> None:
-    """Report THIS model's resolved expert quantization, per mtp stage.
 
-    Read-only. The draft resolves its quantization silently and every nearby
-    message is `info_once`, so the target's identical lines suppress the
-    draft's; without this the draft's path is absent from the log.
+def _capture_draft_quant_evidence(self) -> None:
+    """Snapshot the routed experts' packing BEFORE finalization destroys it.
+
+    Read-only: reads shapes and dtypes, formats strings, stores text. Must run
+    immediately before ``self._finalize_moe()``, which drops the parameters
+    this reads.
     """
-    from vllm.logger import init_logger
-
-    evidence_logger = init_logger("vllm.models.deepseek_v4.dspark_evidence")
-
-    def method_name(module) -> str:
-        if module is None:
-            return "ABSENT"
-        quant_method = getattr(module, "quant_method", None)
-        if quant_method is not None:
-            return type(quant_method).__name__
-        # The mega-MoE routed experts are a plain nn.Module that never goes
-        # through `get_quant_method`, so they carry no `quant_method` at all --
-        # the quantization is materialized directly in their parameters. The
-        # module's own type IS the resolved implementation there.
-        if hasattr(module, "w13_weight") and hasattr(module, "w13_weight_scale"):
-            return type(module).__name__
-        return "UNKNOWN"
 
     def packing(module) -> str:
-        """The routed experts' materialized packing, as MX-vs-NVFP4 evidence.
-
-        MXFP4 stores one E8M0 scale per 32 weights; NVFP4 uses 16-element
-        blocks with FP8-E4M3 scales and a second global scale. Reading the
-        block size off the draft's OWN parameters therefore separates them
-        without trusting any name.
-        """
+        if module is None:
+            return (
+                "scale_kind=ABSENT scale_block=ABSENT "
+                "weight_dtype=ABSENT scale_dtype=ABSENT"
+            )
         weight = getattr(module, "w13_weight", None)
         scale = getattr(module, "w13_weight_scale", None)
         if weight is None or scale is None:
@@ -94,6 +93,48 @@ def _log_draft_quant_evidence(self) -> None:
             f"scale_dtype={getattr(scale, 'dtype', None) or 'UNKNOWN'}"
         )
 
+    def method_name(module) -> str:
+        if module is None:
+            return "ABSENT"
+        quant_method = getattr(module, "quant_method", None)
+        if quant_method is not None:
+            return type(quant_method).__name__
+        # The mega-MoE routed experts never go through `get_quant_method`, so
+        # they carry no quant_method at all -- the module's own type IS the
+        # resolved implementation there.
+        return type(module).__name__
+
+    snapshot = []
+    for layer in self.model.layers:
+        ffn = getattr(layer, "ffn", None)
+        routed = getattr(ffn, "experts", None) if ffn is not None else None
+        snapshot.append((method_name(routed), packing(routed)))
+    setattr(self, EVIDENCE_ATTR, tuple(snapshot))
+
+
+def _log_draft_quant_evidence(self) -> None:
+    """Report the captured evidence, per mtp stage, after finalization.
+
+    Runs immediately AFTER `self._finalize_moe()`, so a stage reported here is
+    one that finalized successfully -- but the routed geometry is read from the
+    pre-finalization snapshot, because finalization drops those parameters.
+    """
+    from vllm.logger import init_logger
+
+    evidence_logger = init_logger("vllm.models.deepseek_v4.dspark_evidence")
+
+    def shared_method_name(module) -> str:
+        if module is None:
+            return "ABSENT"
+        quant_method = getattr(module, "quant_method", None)
+        if quant_method is not None:
+            return type(quant_method).__name__
+        projection = getattr(module, "down_proj", None)
+        projection_method = getattr(projection, "quant_method", None)
+        if projection_method is not None:
+            return type(projection_method).__name__
+        return "UNKNOWN"
+
     hf_config = getattr(self, "config", None)
     draft_model_config = getattr(self, "draft_model_config", None)
 
@@ -110,31 +151,35 @@ def _log_draft_quant_evidence(self) -> None:
         moe_quant_algo = "UNKNOWN"
         scale_fmt = "UNKNOWN"
 
+    # A missing or short snapshot means the capture pass did not run for this
+    # stage; report that rather than inventing a value.
+    snapshot = getattr(self, EVIDENCE_ATTR, ()) or ()
+    unresolved = (
+        "UNKNOWN",
+        "scale_kind=UNKNOWN scale_block=UNKNOWN "
+        "weight_dtype=UNKNOWN scale_dtype=UNKNOWN",
+    )
+
     for stage, layer in enumerate(self.model.layers):
-        ffn = getattr(layer, "ffn", None)
-        routed = getattr(ffn, "experts", None) if ffn is not None else None
-        shared = getattr(ffn, "shared_experts", None) if ffn is not None else None
+        routed_method, routed_packing = (
+            snapshot[stage] if stage < len(snapshot) else unresolved
+        )
         evidence_logger.info(
             "DSpark draft stage mtp.%d routed_experts quantization: "
             "method=%s %s draft_quantization=%s expert_dtype=%s "
             "moe_quant_algo=%s scale_fmt=%s",
             stage,
-            method_name(routed),
-            packing(routed),
+            routed_method,
+            routed_packing,
             draft_quantization,
             expert_dtype,
             moe_quant_algo,
             scale_fmt,
         )
-        shared_method = method_name(shared)
-        if shared_method in ("UNKNOWN", "ABSENT"):
-            shared_proj = (
-                getattr(shared, "down_proj", None) if shared is not None else None
-            )
-            if shared_proj is not None:
-                shared_method = method_name(shared_proj)
+        ffn = getattr(layer, "ffn", None)
+        shared = getattr(ffn, "shared_experts", None) if ffn is not None else None
         evidence_logger.info(
             "DSpark draft stage mtp.%d shared_experts quantization: method=%s",
             stage,
-            shared_method,
+            shared_method_name(shared),
         )

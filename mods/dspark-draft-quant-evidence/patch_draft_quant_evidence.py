@@ -61,7 +61,10 @@ from pathlib import Path
 
 PREFIX = "[dspark-draft-quant-evidence]"
 METHOD_NAME = "_log_draft_quant_evidence"
+CAPTURE_NAME = "_capture_draft_quant_evidence"
+METHOD_NAMES = (CAPTURE_NAME, METHOD_NAME)
 CALL_LINE = f"        self.{METHOD_NAME}()\n"
+CAPTURE_LINE = f"        self.{CAPTURE_NAME}()\n"
 ANCHOR = "        self._finalize_moe()\n"
 CLASS_ANCHOR = "    def load_weights(self"
 INSERT_BEFORE = "\n    def _finalize_moe(self)"
@@ -83,11 +86,14 @@ def method_text() -> str:
     except OSError as exc:  # pragma: no cover - packaging error
         raise Refused(f"cannot read {METHOD_SOURCE_FILE}: {exc}") from exc
 
-    marker = f"def {METHOD_NAME}(self) -> None:"
-    if marker not in source:
-        raise Refused(f"{METHOD_SOURCE_FILE} no longer defines {METHOD_NAME}")
+    first = f"def {METHOD_NAMES[0]}(self) -> None:"
+    if first not in source:
+        raise Refused(f"{METHOD_SOURCE_FILE} no longer defines {METHOD_NAMES[0]}")
+    for name in METHOD_NAMES:
+        if f"def {name}(self) -> None:" not in source:
+            raise Refused(f"{METHOD_SOURCE_FILE} no longer defines {name}")
 
-    body = source[source.index(marker) :].rstrip("\n") + "\n"
+    body = source[source.index(first) :].rstrip("\n") + "\n"
     indented = "".join(
         ("    " + line if line.strip() else line.lstrip(" ")) + "\n"
         for line in body.splitlines()
@@ -95,13 +101,18 @@ def method_text() -> str:
     return "\n" + indented
 
 
-def expected_method_source() -> str:
-    """The method as written in evidence_method.py, un-indented."""
+def expected_method_source(name: str) -> str:
+    """One method as written in evidence_method.py, un-indented."""
     source = METHOD_SOURCE_FILE.read_text()
-    marker = f"def {METHOD_NAME}(self) -> None:"
+    marker = f"def {name}(self) -> None:"
     if marker not in source:
-        raise Refused(f"{METHOD_SOURCE_FILE} no longer defines {METHOD_NAME}")
-    return source[source.index(marker) :].strip("\n")
+        raise Refused(f"{METHOD_SOURCE_FILE} no longer defines {name}")
+    body = source[source.index(marker) :]
+    for other in METHOD_NAMES:
+        cut = f"\n\ndef {other}(self) -> None:"
+        if other != name and cut in body:
+            body = body[: body.index(cut)]
+    return body.strip("\n")
 
 
 def _is_self_call(node: ast.AST, name: str) -> bool:
@@ -134,14 +145,16 @@ def _target_class(tree: ast.Module) -> ast.ClassDef | None:
 def inspect(text: str) -> tuple[str, str]:
     """(state, reason) decided by PARSING the file, not by substring search.
 
-    A substring test accepts "the exact method, plus anything else" -- a stale
-    duplicate, an extra call, trailing content grafted onto the method body.
-    So the method is located as a syntax node and its exact source slice is
-    compared, its placement and uniqueness are checked, and the file may
-    mention the name exactly twice: the definition and the single call.
+    Both injected methods must be present exactly once, in the instrumented
+    class, byte-identical to evidence_method.py, and their calls must BRACKET
+    `self._finalize_moe()`: capture immediately before it, report immediately
+    after it and before the draft-loaded summary. That ordering is the
+    contract, not an accident -- finalization drops the parameters the capture
+    reads, and reporting after it is what makes a reported stage one that
+    finalized successfully.
     """
-    mentions = text.count(METHOD_NAME)
-    if mentions == 0:
+    mentions = {name: text.count(name) for name in METHOD_NAMES}
+    if not any(mentions.values()):
         return CLEAN, "no instrumentation present"
 
     try:
@@ -149,71 +162,84 @@ def inspect(text: str) -> tuple[str, str]:
     except SyntaxError as exc:
         return PARTIAL, f"the file does not parse ({exc})"
 
-    defs = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name == METHOD_NAME
-    ]
-    if len(defs) != 1:
-        return PARTIAL, f"{len(defs)} definitions of {METHOD_NAME} (expected 1)"
-
     target_class = _target_class(tree)
     if target_class is None:
         return PARTIAL, "no class defining load_weights was found"
-    if defs[0] not in target_class.body:
-        return PARTIAL, f"{METHOD_NAME} is not a method of the instrumented class"
 
-    # get_source_segment starts at the `def` keyword, so the first line carries
-    # no indentation while the rest do; pad it back before dedenting or the
-    # common prefix is empty and nothing is stripped.
-    segment = ast.get_source_segment(text, defs[0]) or ""
-    padded = " " * defs[0].col_offset + segment
-    if textwrap.dedent(padded).strip("\n") != expected_method_source():
-        return (
-            PARTIAL,
-            "the injected method differs from evidence_method.py (stale, edited, "
-            "or with content appended to its body)",
-        )
+    for name in METHOD_NAMES:
+        defs = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == name
+        ]
+        if len(defs) != 1:
+            return PARTIAL, f"{len(defs)} definitions of {name} (expected 1)"
+        if defs[0] not in target_class.body:
+            return PARTIAL, f"{name} is not a method of the instrumented class"
+        # get_source_segment starts at the `def` keyword, so the first line
+        # carries no indentation while the rest do; pad it back before
+        # dedenting or the common prefix is empty and nothing is stripped.
+        segment = ast.get_source_segment(text, defs[0]) or ""
+        padded = " " * defs[0].col_offset + segment
+        if textwrap.dedent(padded).strip("\n") != expected_method_source(name):
+            return (
+                PARTIAL,
+                f"the injected {name} differs from evidence_method.py (stale, "
+                "edited, or with content appended to its body)",
+            )
 
     load_weights = next(
         child
         for child in target_class.body
         if isinstance(child, ast.FunctionDef) and child.name == "load_weights"
     )
-    calls = [
-        node
-        for node in ast.walk(load_weights)
-        if _is_self_call(node, METHOD_NAME)
-    ]
-    if len(calls) != 1:
-        return PARTIAL, f"{len(calls)} calls inside load_weights (expected 1)"
 
-    # Placement is part of the contract, not an accident: the report must run
-    # after the MoE is finalized (or it would describe half-built layers) and
-    # before the summary line (so a reader sees them together). A call merely
-    # somewhere in load_weights satisfies neither.
     def _self_call_index(name: str) -> int | None:
         for index, stmt in enumerate(load_weights.body):
             if isinstance(stmt, ast.Expr) and _is_self_call(stmt.value, name):
                 return index
         return None
 
-    call_index = _self_call_index(METHOD_NAME)
-    if call_index is None:
-        return (
-            PARTIAL,
-            f"the call to {METHOD_NAME} is nested inside load_weights rather "
-            "than a statement of its body",
-        )
+    for name in METHOD_NAMES:
+        calls = [
+            node for node in ast.walk(load_weights) if _is_self_call(node, name)
+        ]
+        if len(calls) != 1:
+            return PARTIAL, f"{len(calls)} calls to {name} in load_weights (expected 1)"
+        if _self_call_index(name) is None:
+            return (
+                PARTIAL,
+                f"the call to {name} is nested inside load_weights rather than a "
+                "statement of its body",
+            )
+
     finalize_index = _self_call_index("_finalize_moe")
     if finalize_index is None:
         return PARTIAL, "load_weights no longer calls _finalize_moe() directly"
-    if call_index != finalize_index + 1:
+    capture_index = _self_call_index(CAPTURE_NAME)
+    report_index = _self_call_index(METHOD_NAME)
+
+    if capture_index != finalize_index - 1:
         return (
             PARTIAL,
-            f"the call is at statement {call_index}, not immediately after "
+            f"the capture is at statement {capture_index}, not immediately "
+            f"before _finalize_moe() at {finalize_index}; finalization drops "
+            "the parameters it reads",
+        )
+    if report_index != finalize_index + 1:
+        return (
+            PARTIAL,
+            f"the report is at statement {report_index}, not immediately after "
             f"_finalize_moe() at {finalize_index}",
         )
+
+    for line, label in ((CAPTURE_LINE, "capture"), (CALL_LINE, "report")):
+        if text.count(line) != 1:
+            return (
+                PARTIAL,
+                f"the {label} call line appears {text.count(line)} times at the "
+                "exact expected indentation (expected 1)",
+            )
 
     summary_index = next(
         (
@@ -230,28 +256,22 @@ def inspect(text: str) -> tuple[str, str]:
     )
     if summary_index is None:
         return PARTIAL, "load_weights no longer emits the draft-loaded summary"
-    if call_index >= summary_index:
+    if report_index >= summary_index:
         return (
             PARTIAL,
-            f"the call is at statement {call_index}, not before the "
+            f"the report is at statement {report_index}, not before the "
             f"draft-loaded summary at {summary_index}",
         )
-    if text.count(CALL_LINE) != 1:
-        return (
-            PARTIAL,
-            f"the call line appears {text.count(CALL_LINE)} times at the exact "
-            "expected indentation (expected 1)",
-        )
 
-    # Definition + single call, and nothing else may name it: an appended
-    # duplicate, a leftover comment, or a second call site all land here.
-    if mentions != 2:
-        return (
-            PARTIAL,
-            f"{METHOD_NAME} is mentioned {mentions} times (expected exactly 2: "
-            "the definition and its single call)",
-        )
-    return PATCHED, "definition and call are exactly as this patcher writes them"
+    # Definition + single call for each, and nothing else may name them.
+    for name in METHOD_NAMES:
+        if mentions[name] != 2:
+            return (
+                PARTIAL,
+                f"{name} is mentioned {mentions[name]} times (expected exactly "
+                "2: the definition and its single call)",
+            )
+    return PATCHED, "both methods and their calls are exactly as written here"
 
 
 def classify(text: str) -> str:
@@ -274,7 +294,7 @@ def apply(text: str) -> str:
             "against the current runtime"
         )
 
-    patched = text.replace(ANCHOR, ANCHOR + CALL_LINE, 1)
+    patched = text.replace(ANCHOR, CAPTURE_LINE + ANCHOR + CALL_LINE, 1)
     anchor_idx = patched.index(CLASS_ANCHOR)
     end_idx = patched.index(INSERT_BEFORE, anchor_idx)
     patched = patched[:end_idx] + method_text() + patched[end_idx:]

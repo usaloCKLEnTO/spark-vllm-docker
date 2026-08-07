@@ -138,9 +138,43 @@ def build_model(routed="DeepseekV4MegaMoEExperts", shared="Fp8LinearMethod",
     )
 
 
-def emit(**kwargs) -> list[str]:
-    method, captured = load_injected_method()
-    method(build_model(**kwargs))
+def load_injected_pair():
+    """Both injected functions, sharing one captured-log list."""
+    report, captured = load_injected_method()
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "dspark_evidence_method", METHOD_SOURCE
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module._capture_draft_quant_evidence, report, captured
+
+
+def finalize(model):
+    """What DeepseekV4MegaMoEExperts.finalize_weights() really does.
+
+    It transforms the loader-side parameters into MegaMoE views and then drops
+    them -- `self.w13_weight = None; self.w13_weight_scale = None`. Anything
+    reading geometry after this point sees nothing, which is the whole reason
+    the capture pass exists.
+    """
+    for layer in model.layers:
+        experts = getattr(getattr(layer, "ffn", None), "experts", None)
+        if experts is not None and hasattr(experts, "w13_weight"):
+            experts.w13_weight = None
+            experts.w13_weight_scale = None
+
+
+def emit(skip_capture=False, skip_finalize=False, **kwargs) -> list[str]:
+    """Drive capture -> finalize -> report, the order the patcher enforces."""
+    capture, report, captured = load_injected_pair()
+    model = build_model(**kwargs)
+    if not skip_capture:
+        capture(model)
+    if not skip_finalize:
+        finalize(model.model)
+    report(model)
     return captured
 
 
@@ -434,6 +468,68 @@ class TestInstrumentationSatisfiesTheShippedContracts(unittest.TestCase):
                 result = run_checker(full_log(lines), contract)
                 self.assertEqual(result.returncode, 1)
 
+    def test_the_geometry_survives_finalization_dropping_the_parameters(self):
+        """The blocker this two-phase design exists for.
+
+        `finalize_weights()` sets `w13_weight`/`w13_weight_scale` to None. A
+        reporter that read them after `_finalize_moe()` — as an earlier
+        revision did — emits UNKNOWN on every stage and the gate refuses the
+        run. Every `emit()` here already finalizes; this pins the behaviour
+        explicitly.
+        """
+        lines = emit()  # capture -> finalize (drops params) -> report
+        for line in lines:
+            self.assertNotIn("UNKNOWN", line)
+        routed = [line for line in lines if "routed_experts" in line][0]
+        self.assertIn("scale_block=32", routed)
+        for contract in CONTRACTS:
+            with self.subTest(contract=contract.name):
+                result = run_checker(full_log(lines), contract)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_reading_after_finalization_without_a_capture_is_unresolved(self):
+        """Proof the capture is what saves it, not luck."""
+        lines = emit(skip_capture=True)
+        routed = [line for line in lines if "routed_experts" in line][0]
+        self.assertIn("scale_block=UNKNOWN", routed)
+        result = run_checker(full_log(lines), CONTRACTS[0])
+        self.assertEqual(result.returncode, 1)
+
+    def test_a_punctuation_suffix_on_any_native_field_is_refused(self):
+        """`(?![\\w.])` let `32-evil` through — `-` is not a word character."""
+        fields = {
+            "scale_kind": "scale_kind=block",
+            "scale_block": "scale_block=32",
+            "weight_dtype": "weight_dtype=torch.uint8",
+            "scale_dtype": "scale_dtype=torch.uint8",
+        }
+        for field, token in fields.items():
+            for suffix in ("-evil", "-16", ":evil", ",evil", "/evil"):
+                with self.subTest(field=field, suffix=suffix):
+                    lines = [
+                        line.replace(f"{token} ", f"{token}{suffix} ")
+                        for line in emit()
+                    ]
+                    self.assertTrue(
+                        any(f"{token}{suffix}" in line for line in lines),
+                        "the suffix was not actually applied",
+                    )
+                    result = run_checker(full_log(lines), CONTRACTS[0])
+                    self.assertEqual(
+                        result.returncode,
+                        1,
+                        f"{token}{suffix} accepted as {token}",
+                    )
+
+    def test_a_prefixed_native_field_is_refused(self):
+        """The left edge matters too: `evil-scale_block=32` is not our field."""
+        lines = [
+            line.replace(" scale_block=32", " evil-scale_block=32")
+            for line in emit()
+        ]
+        result = run_checker(full_log(lines), CONTRACTS[0])
+        self.assertEqual(result.returncode, 1)
+
     def test_a_missing_shared_family_on_one_stage_is_refused(self):
         lines = [
             line
@@ -597,9 +693,9 @@ class TestPatcherPostState(unittest.TestCase):
         self.assertEqual(check.returncode, 1)
         self.assertIn("PARTIAL", check.stdout)
 
-    def test_the_call_moved_before_finalize_moe_is_PARTIAL(self):
+    def test_the_report_moved_before_finalize_moe_is_PARTIAL(self):
         """Placement is contractual: reporting before _finalize_moe() would
-        describe half-built layers, so it must not read as applied."""
+        describe layers that had not finalized, so it must not read as applied."""
         self.run_patcher()
         text = self.target.read_text()
         moved = text.replace(
@@ -612,7 +708,33 @@ class TestPatcherPostState(unittest.TestCase):
         check = self.run_patcher("--check")
         self.assertEqual(check.returncode, 1)
         self.assertIn("PARTIAL", check.stdout)
-        self.assertIn("immediately after", check.stderr)
+
+    def test_the_capture_moved_after_finalize_moe_is_PARTIAL(self):
+        """The capture MUST precede finalization -- it drops what the capture
+        reads, so a capture after it would snapshot nothing."""
+        self.run_patcher()
+        text = self.target.read_text()
+        moved = text.replace(
+            "        self._capture_draft_quant_evidence()\n        self._finalize_moe()\n",
+            "        self._finalize_moe()\n        self._capture_draft_quant_evidence()\n",
+            1,
+        )
+        self.assertNotEqual(moved, text)
+        self.target.write_text(moved)
+        check = self.run_patcher("--check")
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("PARTIAL", check.stdout)
+        self.assertIn("immediately before", check.stderr)
+
+    def test_a_missing_capture_call_is_PARTIAL(self):
+        self.run_patcher()
+        text = self.target.read_text()
+        self.target.write_text(
+            text.replace("        self._capture_draft_quant_evidence()\n", "", 1)
+        )
+        check = self.run_patcher("--check")
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("PARTIAL", check.stdout)
 
     def test_another_objects_finalize_moe_does_not_satisfy_adjacency(self):
         """`other._finalize_moe()` must not stand in for `self._finalize_moe()`.
@@ -635,7 +757,7 @@ class TestPatcherPostState(unittest.TestCase):
         check = self.run_patcher("--check")
         self.assertEqual(check.returncode, 1)
         self.assertIn("PARTIAL", check.stdout)
-        self.assertIn("immediately after", check.stderr)
+        self.assertIn("immediately", check.stderr)
 
     def test_the_report_call_on_another_object_is_not_counted_as_ours(self):
         self.run_patcher()

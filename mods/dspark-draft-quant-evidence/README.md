@@ -25,9 +25,29 @@ without merging, and its symptom is 1–4% acceptance with no error anywhere.
 
 ## What it changes
 
-One read-only reporting pass at the end of the draft's own `load_weights`, in
+Two read-only passes inside the draft's own `load_weights`, in
 `vllm/models/deepseek_v4/nvidia/dspark.py`, where the model being described is
-unambiguously the draft. For each stage it prints the resolved quantization
+unambiguously the draft:
+
+```
+self._capture_draft_quant_evidence()   # snapshot, before finalization
+self._finalize_moe()
+self._log_draft_quant_evidence()       # report, after it
+```
+
+**Why two.** `DeepseekV4MegaMoEExperts.finalize_weights()` transforms the
+loader-side parameters into MegaMoE views and then drops them —
+`self.w13_weight = None; self.w13_weight_scale = None`. Nothing after
+`_finalize_moe()` can read the packing geometry, so a single pass placed there
+reports `UNKNOWN` on every stage and the gate refuses the run. Reporting must
+still happen *after* finalization, so that a reported stage is one that
+finalized successfully. The capture therefore snapshots the geometry as
+immutable strings — text only, no tensors and no references that could keep
+freed storage alive — and the report emits that snapshot.
+
+The patcher enforces the bracket: capture immediately before
+`self._finalize_moe()`, report immediately after it and before the
+draft-loaded summary. For each stage it prints the resolved quantization
 method of both expert families:
 
 ```
@@ -37,9 +57,7 @@ DSpark draft stage mtp.0 shared_experts quantization: method=Fp8LinearMethod
 
 It reads already-constructed attributes and formats strings. It selects no
 kernel, changes no dtype, allocates nothing, and moves no weight — DSpark
-behaviour is identical with and without it. The call sits after
-`_finalize_moe()` and before the existing `DSpark draft model loaded: N params`
-line.
+behaviour is identical with and without it.
 
 `method=` names the implementation the runtime actually built for that layer,
 and the geometry beside it proves what that implementation is doing.
@@ -89,9 +107,13 @@ nonsense scale width of 223 into a respectable-looking 32; that now reports
 `UNKNOWN`, which both contracts forbid.
 
 Both contracts assert `scale_kind=block`, `scale_block=32`,
-`weight_dtype=torch.uint8` and `scale_dtype=torch.uint8` **per routed stage**,
-boundary-anchored so `scale_block=32` is not satisfied by `320`. A single
-global match would let `mtp.0` vouch for `mtp.1` and `mtp.2`.
+`weight_dtype=torch.uint8` and `scale_dtype=torch.uint8` **per routed stage**.
+A single global match would let `mtp.0` vouch for `mtp.1` and `mtp.2`.
+
+Each field is delimited by whitespace or end-of-line at **both** ends, so
+neither `320` nor a suffixed `32-evil` satisfies `scale_block=32`, and
+`evil-scale_block=32` does not either. A negative lookahead on word characters
+is not enough — `-`, `:` and `,` are not word characters.
 
 `Mxfp4MoEMethod` is deliberately NOT listed as a native value: a
 quant_method-backed module has no `w13_*` parameters, so it could never satisfy
@@ -107,13 +129,14 @@ satisfy both shipped contracts.
 
 ## Applying it safely
 
-Idempotence is decided on the **complete post-state**, never a substring: the
-exact call line must appear once *and* the full method text must match
-`evidence_method.py`. A stale variant, a half-application, or the name in a
-comment reports `PARTIAL` and is refused rather than mistaken for done. The
-result is compiled before anything is written, and the write is an atomic
-same-directory replace, so a refused or failed apply leaves the file
-byte-identical.
+Idempotence is decided on the **complete post-state**, never a substring.
+Both methods must be present exactly once, be members of the instrumented
+class, match `evidence_method.py` byte for byte, and have exactly one call each
+— with the calls bracketing `self._finalize_moe()` in the required order. A
+stale variant, a half-application, a reordered pair, or the name in a comment
+reports `PARTIAL` and is refused rather than mistaken for done. The result is
+compiled before anything is written, and the write is an atomic same-directory
+replace, so a refused or failed apply leaves the file byte-identical.
 
 ## Why it is a mod and not a tool
 
