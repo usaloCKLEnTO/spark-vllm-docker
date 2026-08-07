@@ -136,11 +136,26 @@ neither `320` nor a suffixed `32-evil` satisfies `scale_block=32`, and
 `evil-scale_block=32` does not either. A negative lookahead on word characters
 is not enough — `-`, `:` and `,` are not word characters.
 
-`Mxfp4MoEMethod` is deliberately NOT listed as a native value: a
-quant_method-backed module has no `w13_*` parameters, so it could never satisfy
-the geometry — advertising it would promise a passing form that cannot exist.
-A build taking that path needs its own contract, re-derived against what it
-actually prints.
+`Mxfp4MoEMethod` **is** the native value for this candidate, and it is what the
+contracts list. That is branch-specific, and the branch matters:
+
+- **Fused path (`use_mega_moe` false — this deployment).** `ffn.experts` is a
+  `MoERunner`; the mod unwraps `.routed_experts` and reads a `RoutedExperts`,
+  which carries BOTH a `quant_method` (`Mxfp4MoEMethod`) and the `w13_*`
+  parameters. Method name and geometry come from the same object, so listing
+  `Mxfp4MoEMethod` is correct and satisfiable.
+- **Direct path (`use_mega_moe` true).** `ffn.experts` is a
+  `DeepseekV4MegaMoEExperts`, which never goes through `get_quant_method` and
+  so carries no `quant_method` at all — there the module's own type is the
+  resolved implementation. The mod handles that shape (`experts_path=direct:`)
+  only when the module really carries the weights, but this candidate's
+  contracts do NOT accept it: they require
+  `experts_path=MoERunner.routed_experts:RoutedExperts`. A build on that branch
+  needs its own contract, re-derived against what it actually prints.
+
+An earlier revision removed `Mxfp4MoEMethod` as an "unreachable native form".
+That was wrong: it was reasoning from the direct path while the deployment runs
+the fused one.
 
 The injected code lives in `evidence_method.py` as real importable source, so
 `tests/test_dspark_draft_quant_evidence_mod.py` drives the exact code that gets

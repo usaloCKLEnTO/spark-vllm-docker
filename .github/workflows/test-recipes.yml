@@ -59,6 +59,7 @@ jobs:
       run: |
         python -m unittest tests.test_dspark_startup_evidence -v
         python -m unittest tests.test_dspark_draft_quant_evidence_mod -v
+        python -m unittest tests.test_dspark_param_count_derivation -v
     
     - name: Verify all recipes with dry-run
       run: |
