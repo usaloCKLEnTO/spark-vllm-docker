@@ -3,6 +3,7 @@
   "counterfactual_missing_routed_mapping": 85,
   "counterfactual_missing_shared_w1w3": 91,
   "expected_param_count": 97,
+  "expert_mapping": "fused",
   "model_revision": "9e165c30e2704aec5d9d593cce3eebd58bbef1cb",
   "per_stage_expert_params": {
     "mtp.0": {

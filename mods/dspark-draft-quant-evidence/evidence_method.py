@@ -102,11 +102,40 @@ def _capture_draft_quant_evidence(self) -> None:
         # resolved implementation there.
         return type(module).__name__
 
+    def unwrap(experts):
+        """Resolve ffn.experts to the module that actually holds the evidence.
+
+        DeepseekV4MoE has exactly two branches (model.py:672-675). With
+        use_mega_moe FALSE -- the observed path here -- it calls the FusedMoE
+        factory, which returns a MoERunner wrapping the real module at
+        `.routed_experts`; the quant_method and the packing parameters live
+        there, not on the wrapper. With use_mega_moe TRUE it assigns
+        DeepseekV4MegaMoEExperts directly, unwrapped.
+
+        Returns (module, path) so the emitted line states which shape was
+        found. An unrecognised wrapper resolves to None rather than being
+        guessed at, so the gate refuses it.
+        """
+        if experts is None:
+            return None, "ABSENT"
+        name = type(experts).__name__
+        if hasattr(experts, "routed_experts"):
+            inner = experts.routed_experts
+            if inner is None:
+                return None, f"{name}.routed_experts=None"
+            return inner, f"{name}.routed_experts:{type(inner).__name__}"
+        # Direct, unwrapped experts: only accepted when the module actually
+        # carries the weights we describe.
+        if hasattr(experts, "w13_weight") and hasattr(experts, "w13_weight_scale"):
+            return experts, f"direct:{name}"
+        return None, f"UNKNOWN-wrapper:{name}"
+
     snapshot = []
     for layer in self.model.layers:
         ffn = getattr(layer, "ffn", None)
-        routed = getattr(ffn, "experts", None) if ffn is not None else None
-        snapshot.append((method_name(routed), packing(routed)))
+        experts = getattr(ffn, "experts", None) if ffn is not None else None
+        module, path = unwrap(experts)
+        snapshot.append((method_name(module), packing(module), path))
     # Literal, not a module constant: only these function bodies are
     # injected into dspark.py, so anything defined beside them here would
     # be an undefined global there -- and compile() cannot see that.
@@ -159,18 +188,20 @@ def _log_draft_quant_evidence(self) -> None:
         "UNKNOWN",
         "scale_kind=UNKNOWN scale_block=UNKNOWN "
         "weight_dtype=UNKNOWN scale_dtype=UNKNOWN",
+        "UNKNOWN",
     )
 
     for stage, layer in enumerate(self.model.layers):
-        routed_method, routed_packing = (
+        routed_method, routed_packing, experts_path = (
             snapshot[stage] if stage < len(snapshot) else unresolved
         )
         evidence_logger.info(
             "DSpark draft stage mtp.%d routed_experts quantization: "
-            "method=%s %s draft_quantization=%s expert_dtype=%s "
+            "method=%s experts_path=%s %s draft_quantization=%s expert_dtype=%s "
             "moe_quant_algo=%s scale_fmt=%s",
             stage,
             routed_method,
+            experts_path,
             routed_packing,
             draft_quantization,
             expert_dtype,

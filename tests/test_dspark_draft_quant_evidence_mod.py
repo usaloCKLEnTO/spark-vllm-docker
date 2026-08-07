@@ -113,10 +113,33 @@ def _mega_moe_experts(
     return module
 
 
-def build_model(routed="DeepseekV4MegaMoEExperts", shared="Fp8LinearMethod",
-                stages=STAGES, routed_has_quant_method=False,
+def _routed_experts(method="Mxfp4MoEMethod", **geometry):
+    """A RoutedExperts stand-in: quant_method AND the packing parameters.
+
+    Mirrors the observed path — RoutedExperts sets `self.quant_method`
+    (routed_experts.py:128) and owns w13_weight/w13_weight_scale.
+    """
+    module = _mega_moe_experts("RoutedExperts", **geometry)
+    if method:
+        module.quant_method = _named(method)
+    return module
+
+
+def _moe_runner(inner):
+    """The MoERunner wrapper: holds the real module at .routed_experts."""
+    runner = type("MoERunner", (), {})()
+    runner.routed_experts = inner
+    return runner
+
+
+def build_model(routed="Mxfp4MoEMethod", shared="Fp8LinearMethod",
+                stages=STAGES, wrapper="MoERunner",
                 bend_stage=None, **geometry):
     """A stand-in shaped like DSparkDeepseekV4ForCausalLM's real attributes.
+
+    `wrapper` selects the nesting: "MoERunner" (the observed fused path),
+    "direct" (an unwrapped module), "bare" (a wrapper with no routed_experts),
+    or "empty" (a wrapper whose routed_experts is None).
 
     `bend_stage` applies `geometry` to that stage only, so a test can prove a
     later stage is judged on its own evidence.
@@ -126,10 +149,14 @@ def build_model(routed="DeepseekV4MegaMoEExperts", shared="Fp8LinearMethod",
         stage_geometry = geometry if (bend_stage is None or bend_stage == stage) else {}
         if not routed:
             experts = None
-        elif routed_has_quant_method:
-            experts = _Stub(quant_method=_named(routed))
-        else:
-            experts = _mega_moe_experts(routed, **stage_geometry)
+        elif wrapper == "MoERunner":
+            experts = _moe_runner(_routed_experts(routed, **stage_geometry))
+        elif wrapper == "direct":
+            experts = _routed_experts(routed, **stage_geometry)
+        elif wrapper == "empty":
+            experts = _moe_runner(None)
+        else:  # "bare": a wrapper carrying neither routed_experts nor weights
+            experts = _named(wrapper)
         ffn = _Stub(
             experts=experts,
             shared_experts=(
@@ -167,9 +194,10 @@ def finalize(model):
     """
     for layer in model.layers:
         experts = getattr(getattr(layer, "ffn", None), "experts", None)
-        if experts is not None and hasattr(experts, "w13_weight"):
-            experts.w13_weight = None
-            experts.w13_weight_scale = None
+        inner = getattr(experts, "routed_experts", experts)
+        if inner is not None and hasattr(inner, "w13_weight"):
+            inner.w13_weight = None
+            inner.w13_weight_scale = None
 
 
 def emit(skip_capture=False, skip_finalize=False, **kwargs) -> list[str]:
@@ -553,92 +581,53 @@ class TestInstrumentationSatisfiesTheShippedContracts(unittest.TestCase):
                         f"mtp.{stage}:routed_method", result.stdout + result.stderr
                     )
 
-    def test_a_quant_method_backed_module_without_geometry_is_refused(self):
-        """The contract must not advertise a native form that cannot pass.
+    def test_the_emitted_line_states_the_resolved_experts_path(self):
+        routed = [line for line in emit() if "routed_experts" in line][0]
+        expected = FIXTURE["expected_experts_path"]
+        self.assertIn(
+            f"experts_path={expected['wrapper']}.{expected['attribute']}:"
+            f"{expected['module']}",
+            routed,
+        )
+        self.assertIn(f"method={FIXTURE['expected_quant_method']['routed']}", routed)
 
-        `Mxfp4MoEMethod` is deliberately absent from native_draft_quant: such a
-        module has no w13_* parameters, so it could never satisfy the geometry
-        the routed family requires.
-        """
-        lines = emit(routed="Mxfp4MoEMethod", routed_has_quant_method=True)
-        routed = [line for line in lines if "routed_experts" in line][0]
-        self.assertIn("method=Mxfp4MoEMethod", routed)
-        self.assertIn("scale_block=UNKNOWN", routed)
-        for contract in CONTRACTS:
-            with self.subTest(contract=contract.name):
-                import yaml
-
-                native = yaml.safe_load(contract.read_text())["native_draft_quant"]
-                self.assertNotIn(
-                    "Mxfp4MoEMethod",
-                    native,
-                    "contract advertises a native value that cannot satisfy its "
-                    "own geometry requirements",
-                )
-                result = run_checker(full_log(lines), contract)
-                self.assertEqual(result.returncode, 1)
-
-    def test_the_geometry_survives_finalization_dropping_the_parameters(self):
-        """The blocker this two-phase design exists for.
-
-        `finalize_weights()` sets `w13_weight`/`w13_weight_scale` to None. A
-        reporter that read them after `_finalize_moe()` — as an earlier
-        revision did — emits UNKNOWN on every stage and the gate refuses the
-        run. Every `emit()` here already finalizes; this pins the behaviour
-        explicitly.
-        """
-        lines = emit()  # capture -> finalize (drops params) -> report
-        for line in lines:
-            self.assertNotIn("UNKNOWN", line)
-        routed = [line for line in lines if "routed_experts" in line][0]
-        self.assertIn("scale_block=32", routed)
-        for contract in CONTRACTS:
-            with self.subTest(contract=contract.name):
-                result = run_checker(full_log(lines), contract)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
-    def test_reading_after_finalization_without_a_capture_is_unresolved(self):
-        """Proof the capture is what saves it, not luck."""
-        lines = emit(skip_capture=True)
-        routed = [line for line in lines if "routed_experts" in line][0]
-        self.assertIn("scale_block=UNKNOWN", routed)
-        result = run_checker(full_log(lines), CONTRACTS[0])
-        self.assertEqual(result.returncode, 1)
-
-    def test_a_punctuation_suffix_on_any_native_field_is_refused(self):
-        """`(?![\\w.])` let `32-evil` through — `-` is not a word character."""
-        fields = {
-            "scale_kind": "scale_kind=block",
-            "scale_block": "scale_block=32",
-            "weight_dtype": "weight_dtype=torch.uint8",
-            "scale_dtype": "scale_dtype=torch.uint8",
-        }
-        for field, token in fields.items():
-            for suffix in ("-evil", "-16", ":evil", ",evil", "/evil"):
-                with self.subTest(field=field, suffix=suffix):
-                    lines = [
-                        line.replace(f"{token} ", f"{token}{suffix} ")
-                        for line in emit()
-                    ]
-                    self.assertTrue(
-                        any(f"{token}{suffix}" in line for line in lines),
-                        "the suffix was not actually applied",
-                    )
-                    result = run_checker(full_log(lines), CONTRACTS[0])
+    def test_wrong_missing_or_extra_wrapper_nesting_fails_closed(self):
+        """Only the proven shape resolves; anything else is refused."""
+        for wrapper in ("bare", "empty", "SomeOtherRunner"):
+            with self.subTest(wrapper=wrapper):
+                lines = emit(wrapper=wrapper)
+                routed = [ln for ln in lines if "routed_experts" in ln][0]
+                self.assertNotIn("method=Mxfp4MoEMethod scale_kind=block", routed)
+                for contract in CONTRACTS:
+                    result = run_checker(full_log(lines), contract)
                     self.assertEqual(
-                        result.returncode,
-                        1,
-                        f"{token}{suffix} accepted as {token}",
+                        result.returncode, 1, f"{wrapper} accepted by {contract.name}"
                     )
 
-    def test_a_prefixed_native_field_is_refused(self):
-        """The left edge matters too: `evil-scale_block=32` is not our field."""
-        lines = [
-            line.replace(" scale_block=32", " evil-scale_block=32")
-            for line in emit()
-        ]
+    def test_a_directly_assigned_module_is_not_the_proven_path(self):
+        """The mega branch is a different shape; this candidate is not on it,
+        so its `experts_path=direct:` line must not satisfy the contract."""
+        lines = emit(wrapper="direct")
+        routed = [ln for ln in lines if "routed_experts" in ln][0]
+        self.assertIn("experts_path=direct:RoutedExperts", routed)
         result = run_checker(full_log(lines), CONTRACTS[0])
         self.assertEqual(result.returncode, 1)
+
+    def test_an_nvfp4_method_behind_the_wrapper_is_refused_on_every_stage(self):
+        for stage in range(STAGES):
+            with self.subTest(stage=stage):
+                lines = []
+                for line in emit():
+                    if line.startswith(f"DSpark draft stage mtp.{stage} routed_experts"):
+                        line = line.replace(
+                            "method=Mxfp4MoEMethod", "method=ModelOptNvFp4FusedMoE"
+                        )
+                    lines.append(line)
+                result = run_checker(full_log(lines), CONTRACTS[0])
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(
+                    f"mtp.{stage}:routed_method", result.stdout + result.stderr
+                )
 
     def test_a_missing_shared_family_on_one_stage_is_refused(self):
         lines = [

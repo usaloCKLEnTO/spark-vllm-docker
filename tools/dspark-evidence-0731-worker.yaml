@@ -32,16 +32,13 @@ draft_scope_markers:
   - draft
 
 native_draft_quant:
-  # THIS build's draft routes through the mega-MoE experts, which are a
-  # plain nn.Module carrying no quant_method -- the module's own type IS
-  # the resolved implementation, and the geometry below pins it to MX.
-  #
-  # `Mxfp4MoEMethod` is deliberately NOT listed. A quant_method-backed
-  # module has no w13_* parameters to read, so it could never satisfy
-  # native_field_patterns; listing it would advertise a native value
-  # that can never pass. A build that takes that path needs its own
-  # contract, re-derived against what it actually prints.
-  - DeepseekV4MegaMoEExperts
+  # use_mega_moe is FALSE on this deployment (model.py:593-595), so
+  # DeepseekV4MoE takes the fused branch: ffn.experts is a MoERunner and
+  # the real module is MoERunner.routed_experts, a RoutedExperts that
+  # DOES carry a quant_method (routed_experts.py:128). That method is
+  # the native value, and it is what quant_config.py:134-153 chooses
+  # between against ModelOptNvFp4FusedMoE.
+  - Mxfp4MoEMethod
 
 target_inherited_quant:
   - ModelOptNvFp4FusedMoE
@@ -75,6 +72,10 @@ per_stage_method:
   # nor a suffixed 32-evil can satisfy `scale_block=32`. A negative
   # lookahead on word characters is not enough -- `-` is not one.
   native_field_patterns:
+    # The evidence must come from the unwrapped module, and the line
+    # states which shape was found. Anything else -- a bare wrapper, an
+    # unrecognised one, a None inner -- fails here.
+    experts_path: "(?:^|\\s)experts_path=MoERunner\\.routed_experts:RoutedExperts(?=\\s|$)"
     scale_kind: "(?:^|\\s)scale_kind=block(?=\\s|$)"
     scale_block: "(?:^|\\s)scale_block=32(?=\\s|$)"
     weight_dtype: "(?:^|\\s)weight_dtype=torch\\.uint8(?=\\s|$)"

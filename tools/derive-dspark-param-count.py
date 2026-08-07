@@ -76,14 +76,32 @@ def replay(
     *,
     drop_shared_w1w3: bool = False,
     drop_routed: bool = False,
+    mapping: str = "fused",
 ) -> tuple[set[str], int]:
-    """Return (destination param names, silently skipped routed weights)."""
+    """Return (destination param names, silently skipped routed weights).
+
+    `mapping` selects which expert mapping `dspark.py::load_weights` builds,
+    which it decides from `first_layer.ffn.use_mega_moe` (dspark.py:428):
+
+      fused -- use_mega_moe FALSE, the observed path on this deployment.
+               `fused_moe_make_expert_params_mapping` delegates to
+               `RoutedExperts.build_expert_params_mapping`, whose destination
+               names carry the wrapper segment: `experts.routed_experts.w13_`.
+      mega  -- use_mega_moe TRUE. `make_deepseek_v4_expert_params_mapping`
+               targets the module directly: `experts.w13_`.
+
+    The two differ in NAMES, not in count -- both collapse a stage's routed
+    weights onto four destinations. That is why an earlier mega-mapping replay
+    returned the right total for the wrong reason, so the mapping is selected
+    explicitly rather than assumed.
+    """
+    prefix = "experts.routed_experts." if mapping == "fused" else "experts."
     expert_mapping = (
         []
         if drop_routed
         else [
             (
-                "experts.w13_" if shard_id in ("w1", "w3") else "experts.w2_",
+                f"{prefix}w13_" if shard_id in ("w1", "w3") else f"{prefix}w2_",
                 f"experts.{expert_id}.{weight_name}.",
             )
             for expert_id in range(num_routed_experts)
@@ -152,13 +170,24 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("snapshot", help="checkpoint snapshot directory")
     parser.add_argument("--num-routed-experts", type=int, default=256)
+    parser.add_argument(
+        "--mapping",
+        choices=("fused", "mega"),
+        default="fused",
+        help="which expert mapping load_weights builds (default: fused, the "
+        "observed use_mega_moe=false path)",
+    )
     parser.add_argument("--json", action="store_true", help="emit JSON on stdout")
     args = parser.parse_args(argv)
 
     names = read_mtp_names(args.snapshot)
-    healthy, skipped = replay(names, args.num_routed_experts)
-    no_shared, _ = replay(names, args.num_routed_experts, drop_shared_w1w3=True)
-    no_routed, _ = replay(names, args.num_routed_experts, drop_routed=True)
+    healthy, skipped = replay(names, args.num_routed_experts, mapping=args.mapping)
+    no_shared, _ = replay(
+        names, args.num_routed_experts, drop_shared_w1w3=True, mapping=args.mapping
+    )
+    no_routed, _ = replay(
+        names, args.num_routed_experts, drop_routed=True, mapping=args.mapping
+    )
 
     per_stage: dict[str, dict[str, int]] = collections.defaultdict(dict)
     for stage in sorted({int(m.group(1)) for n in names if (m := STAGE_RE.match(n))}):
@@ -166,6 +195,7 @@ def main(argv: list[str] | None = None) -> int:
         per_stage[f"mtp.{stage}"] = {
             "routed": sum(
                 1 for p in healthy if p.startswith(prefix) and ".ffn.experts." in p
+                and ".shared_experts." not in p
             ),
             "shared": sum(
                 1 for p in healthy if p.startswith(prefix) and ".shared_experts." in p
@@ -176,6 +206,7 @@ def main(argv: list[str] | None = None) -> int:
         # HF snapshot dirs are named for the revision, so the fixture this
         # produces is tied to the exact checkpoint it was derived from.
         "model_revision": Path(args.snapshot.rstrip("/")).name,
+        "expert_mapping": args.mapping,
         "checkpoint_mtp_tensors": len(names),
         "silently_skipped_routed_weights": skipped,
         "expected_param_count": len(healthy),

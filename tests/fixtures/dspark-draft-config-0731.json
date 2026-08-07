@@ -1,10 +1,16 @@
 {
-  "comment": "Real 0731 values the instrumentation reads, captured from the deployed checkpoint config.json, the draft ModelConfig, and the draft's OWN constructed routed-expert module observed in the instrumented run. Drives the instrumentation-output test at the real runtime shape.",
+  "comment": "Real 0731 values the instrumentation reads. use_mega_moe is FALSE on this deployment (kernel_config.moe_backend != deep_gemm_mega_moe), so DeepseekV4MoE takes the fused branch: ffn.experts is a MoERunner whose .routed_experts is the RoutedExperts module carrying quant_method and the packing parameters.",
   "draft_model_config": {
     "quantization": "deepseek_v4_fp8"
   },
+  "expected_experts_path": {
+    "attribute": "routed_experts",
+    "module": "RoutedExperts",
+    "note": "ffn.experts -> MoERunner.routed_experts -> RoutedExperts.quant_method",
+    "wrapper": "MoERunner"
+  },
   "expected_quant_method": {
-    "routed": "DeepseekV4MegaMoEExperts",
+    "routed": "Mxfp4MoEMethod",
     "shared": "Fp8LinearMethod"
   },
   "expected_routed_packing": {

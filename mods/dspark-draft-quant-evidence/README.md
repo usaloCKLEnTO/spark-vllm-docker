@@ -51,7 +51,7 @@ draft-loaded summary. For each stage it prints the resolved quantization
 method of both expert families:
 
 ```
-DSpark draft stage mtp.0 routed_experts quantization: method=DeepseekV4MegaMoEExperts scale_kind=block scale_block=32 weight_dtype=torch.uint8 scale_dtype=torch.uint8 draft_quantization=deepseek_v4_fp8 expert_dtype=fp4 moe_quant_algo=<none> scale_fmt=ue8m0
+DSpark draft stage mtp.0 routed_experts quantization: method=Mxfp4MoEMethod experts_path=MoERunner.routed_experts:RoutedExperts scale_kind=block scale_block=32 weight_dtype=torch.uint8 scale_dtype=torch.uint8 draft_quantization=deepseek_v4_fp8 expert_dtype=fp4 moe_quant_algo=<none> scale_fmt=ue8m0
 DSpark draft stage mtp.0 shared_experts quantization: method=Fp8LinearMethod
 ```
 
@@ -73,22 +73,43 @@ passing it.
 
 ### Where the values come from
 
-Verified against the reviewed runtime class, not assumed. Two attributes that
-looked obvious do not exist: there is no `self.quant_config` on
-`DSparkDeepseekV4ForCausalLM`, and `DeepseekV4MegaMoEExperts` — a plain
-`nn.Module` that never goes through `get_quant_method` — carries no
-`quant_method` at all. Both were read by earlier revisions, and both produced
-`UNKNOWN`, which the contracts forbid; the second failed a real instrumented
-run. Where no `quant_method` exists the module's own type IS the resolved
-implementation, and the geometry below is what pins it.
+Verified against the installed runtime, not assumed — three earlier revisions
+read objects that do not exist on this path, and each cost a reload.
+
+`DeepseekV4MoE` has exactly two branches (`model.py:672-675`), selected by
+`use_mega_moe = kernel_config.moe_backend == "deep_gemm_mega_moe"`
+(`model.py:593-595`):
+
+| `use_mega_moe` | `ffn.experts` is | quant_method lives on |
+| --- | --- | --- |
+| **false — this deployment** | a **`MoERunner`** returned by the `FusedMoE` *factory function* (`fused_moe/layer.py:100`), wrapping the real module at `.routed_experts` | `RoutedExperts.quant_method` (`routed_experts.py:128`) |
+| true | `DeepseekV4MegaMoEExperts`, assigned directly with no wrapper | nothing — it never goes through `get_quant_method` |
+
+This candidate is on the **fused** path, so the mod unwraps
+`MoERunner.routed_experts` and reads that module. `Mxfp4MoEMethod` is the
+native value there, and it is exactly what `quant_config.py:134-153` chooses
+between against `ModelOptNvFp4FusedMoE` — the defect this gate exists for.
+
+The emitted line states which shape was found (`experts_path=`), and both
+contracts require the proven one, so a bare wrapper, an unrecognised wrapper,
+a `None` inner, or a directly-assigned module all fail closed rather than being
+guessed at.
 
 | Field | Source |
 | --- | --- |
-| `method` | `…ffn.experts` / `.shared_experts` → `.quant_method`, falling back to the module's own type where none exists (see below) |
+| `method`, geometry | `ffn.experts` → `MoERunner.routed_experts` → its `quant_method` and `w13_weight`/`w13_weight_scale` |
+| `experts_path` | the wrapper/attribute/module chain actually resolved |
 | `draft_quantization` | `self.draft_model_config.quantization` — the draft's own `ModelConfig` |
 | `expert_dtype` | `self.config.expert_dtype`, the same `getattr(..., "fp4")` default `load_weights` uses |
 | `moe_quant_algo`, `scale_fmt` | `self.config.quantization_config`, the dict `DeepseekV4FP8Config` reads |
-| `scale_kind`, `scale_block`, `weight_dtype`, `scale_dtype` | the routed experts' OWN `w13_weight` / `w13_weight_scale` |
+
+There is no `self.quant_config` on `DSparkDeepseekV4ForCausalLM`.
+
+**On the capture/report split:** `finalize_mega_moe_weights` is guarded by
+`if self.use_mega_moe` (`model.py:823-825`), so on THIS path it is a no-op and
+nothing destroys the parameters. The split is retained because it costs
+nothing, keeps the reporting-after-finalization semantics, and is correct on
+both branches.
 
 ### Why the geometry is the real evidence
 
