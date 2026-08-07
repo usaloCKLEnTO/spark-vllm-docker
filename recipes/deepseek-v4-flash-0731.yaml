@@ -16,6 +16,13 @@ cluster_only: true
 mods:
   - mods/instanttensor-hybrid-draft-loader
   - mods/fix-deepseek-v4-0731-reasoning-effort
+  # Read-only reporting: makes the draft state its own resolved quantization
+  # per mtp stage. The runtime resolves it silently and `info_once` lets the
+  # target's identical lines suppress the draft's, so without this the draft's
+  # path is absent from the log and cannot be evidenced either way. Patches
+  # models/deepseek_v4/nvidia/dspark.py — disjoint from the two mods above,
+  # which patch model_loader/__init__.py and tokenizers/ respectively.
+  - mods/dspark-draft-quant-evidence
 #   - mods/drop-caches
 
 defaults:
