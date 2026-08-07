@@ -63,6 +63,23 @@ from pathlib import Path
 
 PREFIX = "dspark-startup-evidence"
 
+# The ONLY terms that may establish draft scope. A contract may narrow this set
+# -- the shipped ones use {dspark, draft} -- but may not widen it. Without that
+# rule an override could nominate a field name such as `quantization` as its
+# own "marker" and a target-only line would satisfy the draft check, which is
+# precisely the mis-attribution this gate exists to refuse.
+APPROVED_DRAFT_SCOPE_MARKERS = ("draft", "dspark", "speculative", "speculator")
+
+
+def _marker_matcher(markers):
+    """Match markers as bounded tokens, never as substrings.
+
+    `draft` must not be satisfied inside `redraft_config` or `draftsman`, so the
+    token is delimited by non-word characters (or string edges) on both sides.
+    """
+    alternation = "|".join(re.escape(m) for m in sorted(markers, key=len, reverse=True))
+    return re.compile(rf"(?<![0-9A-Za-z_])(?:{alternation})(?![0-9A-Za-z_])", re.I)
+
 DEFAULT_CONTRACT: dict = {
     # Lines that report the RESOLVED draft/speculative quantization. The
     # captured `value` group is what the draft actually ended up on.
@@ -329,6 +346,19 @@ def validate_types(contract: dict, path: Path | None) -> None:
             f"{where}: draft_scope_markers is empty; any quantization field would "
             "then count as the draft's"
         )
+    approved = {m.lower() for m in APPROVED_DRAFT_SCOPE_MARKERS}
+    unapproved = sorted(
+        {m for m in contract["draft_scope_markers"] if m.lower() not in approved}
+    )
+    if unapproved:
+        raise ContractError(
+            f"{where}: draft_scope_markers may narrow the approved set but not "
+            f"widen it; {', '.join(repr(m) for m in unapproved)} "
+            f"{'is' if len(unapproved) == 1 else 'are'} not among "
+            f"{', '.join(APPROVED_DRAFT_SCOPE_MARKERS)}. A field name is not a "
+            "draft-scope term: nominating one would let a target-only line "
+            "satisfy the draft check."
+        )
 
 
 def compile_patterns(contract: dict) -> tuple[list, dict]:
@@ -381,6 +411,7 @@ def check_draft_quantization(lines: list[str], contract: dict, patterns: list) -
     native = {v.lower() for v in contract["native_draft_quant"]}
     inherited = {v.lower() for v in contract["target_inherited_quant"]}
     markers = [m.lower() for m in contract["draft_scope_markers"]]
+    marker_re = _marker_matcher(markers)
 
     observed: list[dict] = []
     for line in lines:
@@ -400,7 +431,7 @@ def check_draft_quantization(lines: list[str], contract: dict, patterns: list) -
             # The value must be reached THROUGH a draft-scope marker. A field
             # the engine prints about the target is not evidence about the
             # draft, however native its value looks.
-            if not any(marker in span.lower() for marker in markers):
+            if not marker_re.search(span):
                 continue
             # An optional capture group matches while capturing nothing; that
             # is not a reported value, so it must not count as one.

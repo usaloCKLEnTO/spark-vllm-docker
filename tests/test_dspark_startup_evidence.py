@@ -468,6 +468,80 @@ class TestDraftScopeIsEnforced(EvidenceCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_a_field_name_cannot_be_nominated_as_a_scope_marker(self):
+        """The bypass: pattern `quantization=` + marker `quantization`.
+
+        With arbitrary markers allowed, that pair accepted a TARGET-only line
+        and returned ok — the exact mis-attribution the gate exists to refuse.
+        Markers may NARROW the approved set but never widen it.
+        """
+        path = write_json_contract(
+            self,
+            {
+                "draft_quant_patterns": [r"quantization=(?P<value>[A-Za-z0-9_.]+)"],
+                "draft_scope_markers": ["quantization"],
+                "native_draft_quant": ["deepseek_v4_fp8"],
+            },
+        )
+        result = run_checker(self.ENGINE_LINE + "\n", "--contract", path)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("may narrow the approved set but not widen it", result.stderr)
+        self.assertIn("quantization", result.stderr)
+
+    def test_every_unapproved_marker_is_refused(self):
+        for marker in ("quantization", "config", "model", "engine", "quant", ""):
+            with self.subTest(marker=marker):
+                path = write_json_contract(self, {"draft_scope_markers": [marker]})
+                result = run_checker(build_log(), "--contract", path)
+                self.assertEqual(result.returncode, 2)
+
+    def test_the_approved_set_may_be_narrowed(self):
+        """The shipped contracts use a subset; that must stay legal."""
+        for subset in (["dspark", "draft"], ["draft"], ["speculative", "speculator"]):
+            with self.subTest(subset=subset):
+                path = write_json_contract(self, {"draft_scope_markers": subset})
+                result = run_checker(build_log(), "--contract", path)
+                self.assertNotEqual(result.returncode, 2, result.stderr)
+
+    def test_a_marker_is_a_bounded_token_not_a_substring(self):
+        """`draft` must not be satisfied inside a larger identifier."""
+        log = (
+            "INFO [x.py:1] redraft_config quantization: mxfp4\n"
+            "INFO [x.py:2] draftsman_quantization=mxfp4\n"
+        )
+        path = write_json_contract(
+            self,
+            {
+                "draft_quant_patterns": [
+                    r"(?i)redraft_config quantization:\s*(?P<value>\w+)",
+                    r"(?i)draftsman_quantization=(?P<value>\w+)",
+                ],
+                "draft_scope_markers": ["draft"],
+            },
+        )
+        result = run_checker(log, "--contract", path)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no DRAFT-SCOPED", result.stdout)
+
+    def test_a_genuine_bounded_marker_still_matches(self):
+        log = "INFO [x.py:1] DSpark draft quantization: mxfp4\n"
+        path = write_json_contract(
+            self,
+            {
+                "draft_quant_patterns": [
+                    r"(?i)draft quantization:\s*(?P<value>\w+)"
+                ],
+                "draft_scope_markers": ["draft"],
+                "mtp_stages": [],
+                "draft_param_count": {
+                    "pattern": r"loaded:\s*(?P<value>\d+)",
+                    "expected": 97,
+                },
+            },
+        )
+        result = run_checker(log + "loaded: 97\n", "--contract", path)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_emptying_the_scope_markers_is_a_usage_error(self):
         path = write_json_contract(self, {"draft_scope_markers": []})
         result = run_checker(build_log(), "--contract", path)

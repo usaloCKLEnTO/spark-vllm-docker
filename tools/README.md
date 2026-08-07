@@ -97,8 +97,16 @@ replace it, is a usage error — not a pass.
 ### Draft-scoping is enforced, not assumed
 
 A quantization match only counts as the draft's when it reaches its value
-through a `draft_scope_markers` token (`draft`, `dspark`, `speculative`,
-`speculator`) **without** leaving the parenthesised group it started in. Both
+through a `draft_scope_markers` token **without** leaving the parenthesised
+group it started in.
+
+The marker vocabulary is fixed: `draft`, `dspark`, `speculative`, `speculator`.
+A contract may NARROW that set — the shipped ones use `dspark` and `draft` — but
+may not widen it, and an unapproved value is a usage error. Otherwise an
+override could nominate a field name such as `quantization` as its own
+"marker", and a target-only line would satisfy the draft check. Markers match as
+bounded tokens, so `draft` is not satisfied inside `redraft_config` or
+`draftsman_quantization`. Both
 halves are load-bearing, and the second was learned the hard way:
 
 - Without the paren rule, a `dspark` anchor reads past `SpeculativeConfig(...)`
