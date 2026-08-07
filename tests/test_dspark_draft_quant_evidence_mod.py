@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""Offline tests for mods/dspark-draft-quant-evidence.
+
+Two things have to hold, and neither is provable by reading the patcher:
+
+1. The injected method, run against the REAL runtime shape, emits lines the
+   shipped contracts accept -- with no UNKNOWN/ABSENT anywhere. An earlier
+   revision read a `self.quant_config` that this class does not have, so every
+   context field came out UNKNOWN and both contracts (which forbid it) would
+   have failed on an instrumented run. That is caught here by importing the
+   exact injected source and driving it with stand-ins shaped like the
+   attributes the reviewed class really carries.
+
+2. Applying the patch is decided on the COMPLETE post-state. A substring
+   marker would call a stale or half-applied file "already done" and leave a
+   runtime nobody has verified.
+
+Run with: python3 -m unittest tests.test_dspark_draft_quant_evidence_mod -v
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+import types
+import unittest
+from pathlib import Path
+
+PROJECT_DIR = Path(__file__).resolve().parents[1]
+MOD_DIR = PROJECT_DIR / "mods/dspark-draft-quant-evidence"
+PATCHER = MOD_DIR / "patch_draft_quant_evidence.py"
+METHOD_SOURCE = MOD_DIR / "evidence_method.py"
+CHECKER = PROJECT_DIR / "tools/check-dspark-startup-evidence.py"
+FIXTURE = json.loads(
+    (PROJECT_DIR / "tests/fixtures/dspark-draft-config-0731.json").read_text()
+)
+CONTRACTS = (
+    PROJECT_DIR / "tools/dspark-evidence-0731-engine.yaml",
+    PROJECT_DIR / "tools/dspark-evidence-0731-worker.yaml",
+)
+
+STAGES = 3
+
+
+# --- driving the injected method at the real runtime shape -------------------
+
+
+class _Stub:
+    def __init__(self, **attrs):
+        self.__dict__.update(attrs)
+
+
+def _named(class_name):
+    """An object whose type name is what the runtime would report."""
+    return type(class_name, (), {})()
+
+
+def load_injected_method():
+    """Import the EXACT source the patcher injects, with vllm.logger stubbed."""
+    captured: list[str] = []
+
+    logger_module = types.ModuleType("vllm.logger")
+
+    def init_logger(_name):
+        return _Stub(info=lambda fmt, *args: captured.append(fmt % args))
+
+    logger_module.init_logger = init_logger
+    vllm_module = types.ModuleType("vllm")
+    vllm_module.logger = logger_module
+    sys.modules.setdefault("vllm", vllm_module)
+    sys.modules["vllm.logger"] = logger_module
+
+    spec = importlib.util.spec_from_file_location(
+        "dspark_evidence_method", METHOD_SOURCE
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module._log_draft_quant_evidence, captured
+
+
+def build_model(routed="Mxfp4MoEMethod", shared="Fp8LinearMethod", stages=STAGES):
+    """A stand-in shaped like DSparkDeepseekV4ForCausalLM's real attributes."""
+    layers = []
+    for _ in range(stages):
+        ffn = _Stub(
+            experts=(
+                _Stub(quant_method=_named(routed)) if routed else None
+            ),
+            shared_experts=(
+                _Stub(quant_method=_named(shared)) if shared else None
+            ),
+        )
+        layers.append(_Stub(ffn=ffn))
+    return _Stub(
+        draft_model_config=_Stub(**FIXTURE["draft_model_config"]),
+        config=_Stub(**FIXTURE["hf_config"]),
+        model=_Stub(layers=layers),
+    )
+
+
+def emit(**kwargs) -> list[str]:
+    method, captured = load_injected_method()
+    method(build_model(**kwargs))
+    return captured
+
+
+def run_checker(log_text, contract):
+    return subprocess.run(
+        [sys.executable, str(CHECKER), "--contract", str(contract)],
+        input=log_text,
+        capture_output=True,
+        text=True,
+    )
+
+
+# The non-DSpark lines a real startup carries, so the contracts' other clauses
+# are satisfied and these tests isolate the instrumentation's own output.
+ENGINE_CONTEXT = [
+    "INFO [config.py:775] Detected quantization_config.scale_fmt=ue8m0; "
+    "enabling UE8M0 for DeepGEMM.",
+    "INFO [core.py:116] config: speculative_config=SpeculativeConfig("
+    "method='dspark', num_spec_tokens=5), quantization=deepseek_v4_fp8",
+    "(Worker_TP0) INFO [quant_config.py:75] DeepSeek V4 expert_dtype resolved to 'fp4'",
+    "(Worker_TP0) INFO [mxfp4.py:1834] Using B12xExperts",
+    "(Worker_TP0) WARNING [b12x_moe.py:810] B12X MoE force-A8 enabled: using "
+    "quant_mode=w4a8_mx for E8M0 FP4 weights.",
+    "(Worker_TP0) INFO [dspark.py:542] DSpark draft model loaded: 97 params",
+    "(Worker_TP0) INFO [speculator.py:188] Capturing model for DSpark speculator...",
+]
+
+
+def full_log(evidence_lines, context=None):
+    return "\n".join((context or ENGINE_CONTEXT) + list(evidence_lines)) + "\n"
+
+
+class TestInstrumentationOutput(unittest.TestCase):
+    """What the mod actually prints, at the real 0731 shape."""
+
+    def test_it_resolves_every_field_and_never_reports_unknown(self):
+        lines = emit()
+        self.assertEqual(len(lines), STAGES * 2)
+        joined = "\n".join(lines)
+        self.assertNotIn("UNKNOWN", joined)
+        self.assertNotIn("ABSENT", joined)
+
+    def test_it_reports_both_families_for_every_stage(self):
+        lines = emit()
+        for stage in range(STAGES):
+            for family in ("routed_experts", "shared_experts"):
+                with self.subTest(stage=stage, family=family):
+                    self.assertTrue(
+                        any(
+                            f"mtp.{stage} {family} quantization:" in line
+                            for line in lines
+                        ),
+                        f"no line for mtp.{stage} {family}",
+                    )
+
+    def test_it_reports_the_native_methods_and_the_draft_config(self):
+        routed = [line for line in emit() if "routed_experts" in line][0]
+        self.assertIn(
+            f"method={FIXTURE['expected_quant_method']['routed']}", routed
+        )
+        self.assertIn(
+            f"draft_quantization={FIXTURE['draft_model_config']['quantization']}",
+            routed,
+        )
+        self.assertIn(f"expert_dtype={FIXTURE['hf_config']['expert_dtype']}", routed)
+        # The checkpoint sets no moe_quant_algo; empty is what selects the
+        # native path, and it must read as a value rather than a parse failure.
+        self.assertIn("moe_quant_algo=<none>", routed)
+
+    def test_a_missing_quant_config_attribute_reports_unknown_not_a_guess(self):
+        """The regression: reading an attribute this class does not have."""
+        method, captured = load_injected_method()
+        model = build_model()
+        del model.draft_model_config
+        method(model)
+        self.assertTrue(any("draft_quantization=UNKNOWN" in c for c in captured))
+
+
+class TestInstrumentationSatisfiesTheShippedContracts(unittest.TestCase):
+    """End-to-end: the emitted lines are what the contracts actually require."""
+
+    def setUp(self):
+        try:
+            import yaml  # noqa: F401
+        except ImportError:
+            self.skipTest("PyYAML unavailable; shipped contracts are YAML")
+
+    def test_engine_contract_passes_on_an_instrumented_log(self):
+        result = run_checker(full_log(emit()), CONTRACTS[0])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_worker_contract_passes_on_an_instrumented_log(self):
+        context = [
+            line for line in ENGINE_CONTEXT if "speculative_config" not in line
+        ]
+        result = run_checker(full_log(emit(), context), CONTRACTS[1])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_the_same_log_without_the_instrumentation_is_refused(self):
+        for contract in CONTRACTS:
+            with self.subTest(contract=contract.name):
+                result = run_checker(full_log([]), contract)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("draft_quantization", result.stdout + result.stderr)
+
+    def test_an_nvfp4_draft_method_is_refused(self):
+        """The defect this whole gate exists for, seen through the mod."""
+        result = run_checker(
+            full_log(emit(routed="ModelOptNvFp4FusedMoE")), CONTRACTS[0]
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("draft_quantization", result.stdout + result.stderr)
+
+    def test_an_unresolved_field_is_refused(self):
+        method, captured = load_injected_method()
+        model = build_model()
+        del model.config
+        method(model)
+        result = run_checker(full_log(captured), CONTRACTS[0])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unresolved_draft_evidence", result.stdout + result.stderr)
+
+    def test_a_missing_shared_family_on_one_stage_is_refused(self):
+        lines = [
+            line
+            for line in emit()
+            if not (line.startswith("DSpark draft stage mtp.2 shared_experts"))
+        ]
+        result = run_checker(full_log(lines), CONTRACTS[0])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("mtp.2:shared_experts", result.stdout + result.stderr)
+
+
+# --- P2: idempotence decided on the complete post-state ----------------------
+
+
+class TestPatcherPostState(unittest.TestCase):
+    """A substring marker would call a half-applied file done."""
+
+    def setUp(self):
+        import tempfile
+
+        self.root = Path(tempfile.mkdtemp()) / "deepseek_v4"
+        (self.root / "nvidia").mkdir(parents=True)
+        self.target = self.root / "nvidia" / "dspark.py"
+        self.target.write_text(PRISTINE_STUB)
+
+    def run_patcher(self, *args):
+        return subprocess.run(
+            [sys.executable, str(PATCHER), str(self.root), *args],
+            capture_output=True,
+            text=True,
+        )
+
+    def test_clean_then_apply_then_idempotent(self):
+        self.assertIn("CLEAN", self.run_patcher("--check").stdout)
+        self.assertEqual(self.run_patcher().returncode, 0)
+        self.assertIn("PATCHED", self.run_patcher("--check").stdout)
+        again = self.run_patcher()
+        self.assertEqual(again.returncode, 0)
+        self.assertIn("already applied", again.stdout)
+
+    def test_the_result_compiles_and_calls_before_the_summary_line(self):
+        self.run_patcher()
+        text = self.target.read_text()
+        compile(text, "patched", "exec")
+        self.assertLess(
+            text.index("self._log_draft_quant_evidence()"),
+            text.index("DSpark draft model loaded"),
+        )
+
+    def test_a_call_without_the_method_is_PARTIAL_and_refused(self):
+        self.target.write_text(
+            PRISTINE_STUB.replace(
+                "        self._finalize_moe()\n",
+                "        self._finalize_moe()\n        self._log_draft_quant_evidence()\n",
+            )
+        )
+        check = self.run_patcher("--check")
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("PARTIAL", check.stdout)
+        apply_result = self.run_patcher()
+        self.assertEqual(apply_result.returncode, 1)
+        self.assertIn("partially or differently instrumented", apply_result.stderr)
+
+    def test_a_stale_method_variant_is_PARTIAL_not_already_applied(self):
+        """The exact failure a substring marker hides."""
+        self.run_patcher()
+        stale = self.target.read_text().replace(
+            "moe_quant_algo=%s", "moe_quant_algo=STALE%s", 1
+        )
+        self.target.write_text(stale)
+        check = self.run_patcher("--check")
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("PARTIAL", check.stdout)
+
+    def test_the_name_in_a_comment_alone_is_not_applied(self):
+        self.target.write_text(
+            "# _log_draft_quant_evidence is not applied here\n" + PRISTINE_STUB
+        )
+        self.assertEqual(self.run_patcher("--check").returncode, 1)
+
+    def test_a_duplicated_call_is_PARTIAL(self):
+        self.run_patcher()
+        text = self.target.read_text().replace(
+            "        self._log_draft_quant_evidence()\n",
+            "        self._log_draft_quant_evidence()\n"
+            "        self._log_draft_quant_evidence()\n",
+            1,
+        )
+        self.target.write_text(text)
+        self.assertIn("PARTIAL", self.run_patcher("--check").stdout)
+
+    def test_an_ambiguous_anchor_is_refused(self):
+        self.target.write_text(
+            PRISTINE_STUB.replace(
+                "        self._finalize_moe()\n",
+                "        self._finalize_moe()\n        self._finalize_moe()\n",
+            )
+        )
+        result = self.run_patcher()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("refusing to guess", result.stderr)
+
+    def test_a_missing_anchor_is_refused_not_force_applied(self):
+        self.target.write_text(PRISTINE_STUB.replace("        self._finalize_moe()\n", ""))
+        result = self.run_patcher()
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.target.read_text().count("_log_draft_quant_evidence"), 0)
+
+    def test_a_refused_apply_leaves_the_file_byte_identical(self):
+        original = PRISTINE_STUB.replace("        self._finalize_moe()\n", "")
+        self.target.write_text(original)
+        self.run_patcher()
+        self.assertEqual(self.target.read_text(), original)
+        # and no temp files were left behind
+        self.assertEqual(
+            [p.name for p in self.target.parent.iterdir()], [self.target.name]
+        )
+
+
+# Minimal file carrying the exact structural anchors the patcher targets, in
+# the order the reviewed runtime has them.
+PRISTINE_STUB = '''"""stub"""
+
+
+class DSparkDeepseekV4ForCausalLM:
+    def load_weights(self, weights):
+        loaded_params = set()
+        self._finalize_moe()
+        self.model.finalize_mhc_weights()
+        logger.info_once("DSpark draft model loaded: %d params", len(loaded_params))
+        return loaded_params
+
+    def _finalize_moe(self) -> None:
+        for layer in self.model.layers:
+            layer.ffn.finalize_mega_moe_weights()
+'''
+
+
+if __name__ == "__main__":
+    unittest.main()

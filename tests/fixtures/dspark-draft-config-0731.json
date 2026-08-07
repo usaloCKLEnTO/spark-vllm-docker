@@ -1,0 +1,25 @@
+{
+  "comment": "Real 0731 values the instrumentation reads, captured from the deployed checkpoint config.json and the draft ModelConfig. Used to drive the instrumentation-output test at the real runtime shape.",
+  "draft_model_config": {
+    "quantization": "deepseek_v4_fp8"
+  },
+  "expected_quant_method": {
+    "routed": "Mxfp4MoEMethod",
+    "shared": "Fp8LinearMethod"
+  },
+  "hf_config": {
+    "expert_dtype": "fp4",
+    "num_nextn_predict_layers": 1,
+    "quantization_config": {
+      "activation_scheme": "dynamic",
+      "fmt": "e4m3",
+      "quant_method": "fp8",
+      "scale_fmt": "ue8m0",
+      "weight_block_size": [
+        128,
+        128
+      ]
+    }
+  },
+  "model_revision": "9e165c30e2704aec5d9d593cce3eebd58bbef1cb"
+}
