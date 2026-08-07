@@ -141,7 +141,21 @@ Two of those look redundant and are not. `ast.get_source_segment` starts at the
 `self.<name>()` call site. And the bracket only means something around one
 finalization — a second `self._finalize_moe()` elsewhere in `load_weights`
 would leave the pair straddling the first while the run finalized again
-afterwards. A
+afterwards.
+
+That count is taken over the whole function, not its top-level statements.
+A nested call —
+
+```python
+self._log_draft_quant_evidence()
+if loaded_params:
+    self._finalize_moe()      # invisible to a direct-statement scan
+```
+
+— leaves the direct count at one, so adjacency still holds around the first
+call while the run finalizes a second time, after the geometry has been read.
+The single finalization must also BE a direct body statement; if the only one
+is nested, there is nothing for the pair to bracket. A
 stale variant, a half-application, a reordered pair, or the name in a comment
 reports `PARTIAL` and is refused rather than mistaken for done. The result is
 compiled before anything is written, and the write is an atomic same-directory

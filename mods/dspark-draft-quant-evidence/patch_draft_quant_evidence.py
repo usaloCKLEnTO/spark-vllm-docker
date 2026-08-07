@@ -238,18 +238,29 @@ def inspect(text: str) -> tuple[str, str]:
                 "statement of its body",
             )
 
-    finalize_indices = _self_call_indices("_finalize_moe")
-    if not finalize_indices:
-        return PARTIAL, "load_weights no longer calls _finalize_moe() directly"
-    if len(finalize_indices) != 1:
-        # Bracketing only means anything against ONE finalization. A second
-        # call elsewhere would leave the pair straddling the first while the
-        # run finalized again afterwards.
+    # Count EVERY finalization, nested ones included. Scanning only the direct
+    # body statements would miss a `self._finalize_moe()` inside an `if` after
+    # the report: adjacency would still hold around the first call while the
+    # run finalized a second time, after the geometry had already been read.
+    all_finalize_calls = [
+        node for node in ast.walk(load_weights) if _is_self_call(node, "_finalize_moe")
+    ]
+    if not all_finalize_calls:
+        return PARTIAL, "load_weights no longer calls _finalize_moe()"
+    if len(all_finalize_calls) != 1:
         return (
             PARTIAL,
-            f"load_weights calls self._finalize_moe() {len(finalize_indices)} "
-            "times (expected exactly 1); the capture/report bracket is only "
-            "meaningful around a single finalization",
+            f"load_weights calls self._finalize_moe() {len(all_finalize_calls)} "
+            "times anywhere in its body (expected exactly 1); the capture/report "
+            "bracket is only meaningful around a single finalization",
+        )
+
+    finalize_indices = _self_call_indices("_finalize_moe")
+    if len(finalize_indices) != 1:
+        return (
+            PARTIAL,
+            "the single self._finalize_moe() is nested inside load_weights "
+            "rather than a statement of its body, so nothing can bracket it",
         )
     finalize_index = finalize_indices[0]
     capture_index = _self_call_index(CAPTURE_NAME)

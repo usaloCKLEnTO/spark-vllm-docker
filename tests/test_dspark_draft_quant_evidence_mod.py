@@ -949,6 +949,49 @@ class TestPatcherPostState(unittest.TestCase):
         self.assertIn("PARTIAL", check.stdout)
         self.assertIn("2 times", check.stderr)
 
+    def test_a_NESTED_second_finalize_moe_is_PARTIAL(self):
+        """Counting only the direct body statements misses this one.
+
+        A `self._finalize_moe()` inside an `if` leaves the direct-statement
+        count at one, so adjacency still holds around the first call — while
+        the run finalizes a second time, after the geometry was already read.
+        """
+        cases = {
+            "after the report": (
+                "        self._log_draft_quant_evidence()\n",
+                "        self._log_draft_quant_evidence()\n"
+                "        if loaded_params:\n            self._finalize_moe()\n",
+            ),
+            "before the capture": (
+                "        self._capture_draft_quant_evidence()\n",
+                "        if loaded_params:\n            self._finalize_moe()\n"
+                "        self._capture_draft_quant_evidence()\n",
+            ),
+        }
+        for where, (old, new) in cases.items():
+            with self.subTest(nested=where):
+                self.target.write_text(PRISTINE_STUB)
+                self.run_patcher()
+                self.target.write_text(self.target.read_text().replace(old, new, 1))
+                check = self.run_patcher("--check")
+                self.assertEqual(check.returncode, 1)
+                self.assertIn("PARTIAL", check.stdout)
+                self.assertIn("2 times anywhere", check.stderr)
+
+    def test_a_solely_nested_finalize_moe_leaves_nothing_to_bracket(self):
+        self.run_patcher()
+        self.target.write_text(
+            self.target.read_text().replace(
+                "        self._finalize_moe()\n",
+                "        if loaded_params:\n            self._finalize_moe()\n",
+                1,
+            )
+        )
+        check = self.run_patcher("--check")
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("PARTIAL", check.stdout)
+        self.assertIn("nested", check.stderr)
+
     def test_a_second_finalize_moe_before_the_capture_is_PARTIAL(self):
         self.run_patcher()
         text = self.target.read_text()
