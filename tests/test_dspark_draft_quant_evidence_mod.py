@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
 """Offline tests for mods/dspark-draft-quant-evidence.
 
-Two things have to hold, and neither is provable by reading the patcher:
+Three things have to hold, and none is provable by reading the patcher. Each
+was learned from a revision that compiled, imported cleanly, and would still
+have failed a real launch:
 
-1. The injected method, run against the REAL runtime shape, emits lines the
-   shipped contracts accept -- with no UNKNOWN/ABSENT anywhere. An earlier
-   revision read a `self.quant_config` that this class does not have, so every
-   context field came out UNKNOWN and both contracts (which forbid it) would
-   have failed on an instrumented run. That is caught here by importing the
-   exact injected source and driving it with stand-ins shaped like the
-   attributes the reviewed class really carries.
+1. The injected code, driven at the REAL runtime shape, emits lines the shipped
+   contracts accept -- no UNKNOWN/ABSENT anywhere. One revision read a
+   `self.quant_config` this class does not have; another read the packing
+   geometry AFTER `_finalize_moe()` had set those parameters to None. Both
+   emitted UNKNOWN, which the contracts forbid.
 
-2. Applying the patch is decided on the COMPLETE post-state. A substring
-   marker would call a stale or half-applied file "already done" and leave a
-   runtime nobody has verified.
+2. The injected bodies are SELF-CONTAINED. Importing evidence_method.py hands
+   the functions that module's globals, so a constant defined beside them
+   resolves there and hides a NameError in dspark.py, which receives only the
+   bodies. `run_from_patched_target` therefore execs the patched file and
+   drives the class it defines.
+
+3. Applying the patch is decided on the COMPLETE post-state, including the
+   capture/finalize/report order. A substring marker would call a stale or
+   half-applied file "already done" and leave a runtime nobody has verified.
 
 Run with: python3 -m unittest tests.test_dspark_draft_quant_evidence_mod -v
 """
@@ -205,6 +211,110 @@ ENGINE_CONTEXT = [
 
 def full_log(evidence_lines, context=None):
     return "\n".join((context or ENGINE_CONTEXT) + list(evidence_lines)) + "\n"
+
+
+def run_from_patched_target(**kwargs):
+    """Execute the methods from the PATCHED FILE's own namespace.
+
+    Importing evidence_method.py gives the functions that module's globals, so
+    anything they reference from beside them resolves and the test passes --
+    while the real dspark.py, which receives ONLY the function bodies, raises
+    NameError. That is exactly how an `EVIDENCE_ATTR` module constant reached a
+    launch-blocking state: it compiled, and it imported cleanly.
+
+    So: patch a stub, exec the patched source in a fresh namespace, and drive
+    the class it defines. Any global the methods need and do not carry blows up
+    here.
+    """
+    import tempfile
+
+    root = Path(tempfile.mkdtemp()) / "deepseek_v4"
+    (root / "nvidia").mkdir(parents=True)
+    target = root / "nvidia" / "dspark.py"
+    target.write_text(PRISTINE_STUB)
+    result = subprocess.run(
+        [sys.executable, str(PATCHER), str(root)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    captured: list[str] = []
+    logger_module = types.ModuleType("vllm.logger")
+    logger_module.init_logger = lambda _n: _Stub(
+        info=lambda fmt, *args: captured.append(fmt % args)
+    )
+    vllm_module = types.ModuleType("vllm")
+    vllm_module.logger = logger_module
+    sys.modules.setdefault("vllm", vllm_module)
+    sys.modules["vllm.logger"] = logger_module
+
+    namespace: dict = {"__name__": "patched_dspark"}
+    exec(compile(target.read_text(), str(target), "exec"), namespace)
+    cls = namespace["DSparkDeepseekV4ForCausalLM"]
+
+    model = build_model(**kwargs)
+    instance = object.__new__(cls)
+    instance.draft_model_config = model.draft_model_config
+    instance.config = model.config
+    instance.model = model.model
+
+    instance._capture_draft_quant_evidence()
+    finalize(model.model)
+    instance._log_draft_quant_evidence()
+    return captured
+
+
+class TestInjectedMethodsAreSelfContained(unittest.TestCase):
+    """The injected bodies must need nothing that is not injected with them."""
+
+    def test_they_run_in_the_patched_targets_own_namespace(self):
+        lines = run_from_patched_target()
+        self.assertEqual(len(lines), STAGES * 2)
+        for line in lines:
+            self.assertNotIn("UNKNOWN", line)
+            self.assertNotIn("ABSENT", line)
+
+    def test_the_patched_target_defines_every_global_they_reference(self):
+        """A NameError here means a constant was left behind in the mod file."""
+        import tempfile
+
+        root = Path(tempfile.mkdtemp()) / "deepseek_v4"
+        (root / "nvidia").mkdir(parents=True)
+        target = root / "nvidia" / "dspark.py"
+        target.write_text(PRISTINE_STUB)
+        subprocess.run(
+            [sys.executable, str(PATCHER), str(root)], capture_output=True, text=True
+        )
+        patched = target.read_text()
+        beside = [
+            line.split("=")[0].strip()
+            for line in METHOD_SOURCE.read_text().splitlines()
+            if line and not line.startswith((" ", "\t", "#", "def ", "from ", "import "))
+            and "=" in line and not line.startswith('"')
+        ]
+        for name in beside:
+            with self.subTest(name=name):
+                self.assertNotIn(
+                    name,
+                    patched,
+                    f"{name} is defined beside the methods but referenced inside "
+                    "them; it will be an undefined global in dspark.py",
+                )
+
+    def test_the_emitted_lines_pass_both_contracts_end_to_end(self):
+        try:
+            import yaml  # noqa: F401
+        except ImportError:
+            self.skipTest("PyYAML unavailable; shipped contracts are YAML")
+        lines = run_from_patched_target()
+        for contract in CONTRACTS:
+            with self.subTest(contract=contract.name):
+                context = (
+                    ENGINE_CONTEXT
+                    if "engine" in contract.name
+                    else [c for c in ENGINE_CONTEXT if "speculative_config" not in c]
+                )
+                result = run_checker(full_log(lines, context), contract)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class TestInstrumentationOutput(unittest.TestCase):

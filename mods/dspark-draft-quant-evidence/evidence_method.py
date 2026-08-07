@@ -45,8 +45,6 @@ There is no ``self.quant_config`` on this class.
 
 from __future__ import annotations
 
-EVIDENCE_ATTR = "_dspark_quant_evidence"
-
 
 def _capture_draft_quant_evidence(self) -> None:
     """Snapshot the routed experts' packing BEFORE finalization destroys it.
@@ -109,7 +107,10 @@ def _capture_draft_quant_evidence(self) -> None:
         ffn = getattr(layer, "ffn", None)
         routed = getattr(ffn, "experts", None) if ffn is not None else None
         snapshot.append((method_name(routed), packing(routed)))
-    setattr(self, EVIDENCE_ATTR, tuple(snapshot))
+    # Literal, not a module constant: only these function bodies are
+    # injected into dspark.py, so anything defined beside them here would
+    # be an undefined global there -- and compile() cannot see that.
+    setattr(self, "_dspark_quant_evidence", tuple(snapshot))
 
 
 def _log_draft_quant_evidence(self) -> None:
@@ -153,7 +154,7 @@ def _log_draft_quant_evidence(self) -> None:
 
     # A missing or short snapshot means the capture pass did not run for this
     # stage; report that rather than inventing a value.
-    snapshot = getattr(self, EVIDENCE_ATTR, ()) or ()
+    snapshot = getattr(self, "_dspark_quant_evidence", ()) or ()
     unresolved = (
         "UNKNOWN",
         "scale_kind=UNKNOWN scale_block=UNKNOWN "

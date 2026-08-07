@@ -8,10 +8,17 @@ The 0731 runtime resolves the draft's expert quantization but never says so.
 result is a log in which the draft's path is simply absent -- unprovable either
 way, which is exactly the state the evidence gate must refuse.
 
-This mod injects ONE read-only reporting pass at the end of the draft's own
-`load_weights`, where the model being described is unambiguously the draft. The
-injected code lives in `evidence_method.py` as real importable source, so the
-tests exercise what actually gets injected rather than a copy of it.
+This mod injects TWO read-only passes into the draft's own `load_weights`,
+where the model being described is unambiguously the draft: a capture
+immediately BEFORE `self._finalize_moe()` -- which drops the parameters the
+packing geometry is read from -- and a report immediately after it, so a
+reported stage is one that finalized successfully.
+
+The injected code lives in `evidence_method.py` as real importable source, so
+the tests exercise what actually gets injected rather than a copy of it. ONLY
+the function bodies are injected: anything defined beside them in that file
+would be an undefined global inside dspark.py, and `compile()` cannot see
+that -- so the methods must be self-contained.
 
 It reads already-constructed attributes and formats strings. It selects no
 kernel, changes no dtype, and moves no weight -- DSpark behaviour is identical
