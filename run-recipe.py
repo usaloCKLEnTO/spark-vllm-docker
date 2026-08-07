@@ -453,7 +453,17 @@ def generate_launch_script(
         tensor_parallel: Number of GPUs for tensor parallelism
         gpu_memory_utilization: Fraction of GPU memory to use
         max_model_len: Maximum sequence length
+        max_num_batched_tokens: Scheduler token budget per engine iteration
+        max_num_seqs: Maximum concurrent sequences
         (custom variables can be added via recipe defaults)
+
+    OVERRIDE VS EXTRA ARGS:
+        A key with a typed CLI override is substituted INTO its {placeholder},
+        so the flag appears exactly once. A key without one can only be reached
+        through extra args, which appends a SECOND flag after the template
+        already rendered the default. vLLM last-wins resolves it, but the
+        rendered command stops being reconstructable from the recipe — so a
+        tunable knob should get an override rather than rely on extra args.
 
     SOLO BEHAVIOR:
         - Strips distributed executor configuration
@@ -776,6 +786,18 @@ Examples:
         type=int,
         dest="max_model_len",
         help="Override max model length",
+    )
+    override_group.add_argument(
+        "--max-num-batched-tokens",
+        type=int,
+        dest="max_num_batched_tokens",
+        help="Override the scheduler's per-iteration token budget",
+    )
+    override_group.add_argument(
+        "--max-num-seqs",
+        type=int,
+        dest="max_num_seqs",
+        help="Override the maximum number of concurrent sequences",
     )
 
     # Launch options (passed to launch-cluster.sh)
@@ -1255,6 +1277,8 @@ Examples:
         "tensor_parallel",
         "gpu_memory_utilization",
         "max_model_len",
+        "max_num_batched_tokens",
+        "max_num_seqs",
     ]:
         value = getattr(args, key, None)
         if value is not None:
@@ -1274,6 +1298,8 @@ Examples:
             "-tp": "tensor_parallel",
             "--gpu-memory-utilization": "gpu_memory_utilization",
             "--max-model-len": "max_model_len",
+            "--max-num-batched-tokens": "max_num_batched_tokens",
+            "--max-num-seqs": "max_num_seqs",
         }
         for i, arg in enumerate(extra_args):
             # Check both exact flag and =value syntax
