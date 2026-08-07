@@ -72,13 +72,18 @@ APPROVED_DRAFT_SCOPE_MARKERS = ("draft", "dspark", "speculative", "speculator")
 
 
 def _marker_matcher(markers):
-    """Match markers as bounded tokens, never as substrings.
+    r"""Match markers as bounded tokens, never as substrings.
 
     `draft` must not be satisfied inside `redraft_config` or `draftsman`, so the
-    token is delimited by non-word characters (or string edges) on both sides.
+    token is delimited by a non-word character (or a string edge) on both sides.
+
+    The boundary is `\w`, which under Python's default Unicode semantics covers
+    non-ASCII identifier characters. An explicit ASCII class would not: `é` sits
+    outside `[0-9A-Za-z_]`, so `drafté_quantization` would satisfy an ASCII
+    lookaround while still embedding the marker in a larger identifier.
     """
     alternation = "|".join(re.escape(m) for m in sorted(markers, key=len, reverse=True))
-    return re.compile(rf"(?<![0-9A-Za-z_])(?:{alternation})(?![0-9A-Za-z_])", re.I)
+    return re.compile(rf"(?<!\w)(?:{alternation})(?!\w)", re.I)
 
 DEFAULT_CONTRACT: dict = {
     # Lines that report the RESOLVED draft/speculative quantization. The

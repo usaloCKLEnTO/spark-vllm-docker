@@ -523,6 +523,32 @@ class TestDraftScopeIsEnforced(EvidenceCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("no DRAFT-SCOPED", result.stdout)
 
+    def test_a_marker_inside_a_UNICODE_identifier_is_not_a_token(self):
+        """ASCII lookarounds let `drafté_quantization` through: `é` is outside
+        `[0-9A-Za-z_]`, so the boundary appeared satisfied while the marker was
+        still embedded in a larger identifier."""
+        cases = {
+            "latin-1 accent": "drafté_quantization=mxfp4",
+            "sharp s": "draftß_quantization=mxfp4",
+            "cyrillic": "draftд_quantization=mxfp4",
+            "combining mark": "draftä_quantization=mxfp4",
+            "leading non-ascii": "üdraft_quantization=mxfp4",
+        }
+        for name, line in cases.items():
+            with self.subTest(case=name):
+                path = write_json_contract(
+                    self,
+                    {
+                        "draft_quant_patterns": [
+                            r"(?i)\w*_?quantization=(?P<value>\w+)"
+                        ],
+                        "draft_scope_markers": ["draft"],
+                    },
+                )
+                result = run_checker(f"INFO [x.py:1] {line}\n", "--contract", path)
+                self.assertEqual(result.returncode, 1, f"{line} was accepted")
+                self.assertIn("no DRAFT-SCOPED", result.stdout)
+
     def test_a_genuine_bounded_marker_still_matches(self):
         log = "INFO [x.py:1] DSpark draft quantization: mxfp4\n"
         path = write_json_contract(
