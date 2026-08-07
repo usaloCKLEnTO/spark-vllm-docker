@@ -1,0 +1,81 @@
+# Evidence contract for DeepSeek-V4-Flash-0731 DSpark on the ENGINE (head) node,
+# derived from the log this candidate build actually emits
+# (vLLM v0.1.dev19023+g30038602b, B12X sparkinfer).
+#
+# Scope: the node running APIServer/EngineCore, whose log carries the resolved
+# engine config as well as the worker-scoped lines. A TP peer's log has no
+# engine config in it and must be checked with
+# `dspark-evidence-0731-worker.yaml` -- running THIS contract against a worker
+# log fails, correctly, rather than passing on a subset.
+#
+# Why this file exists: the built-in contract guessed a log vocabulary that this
+# build does not use. It expects per-stage `mtp.0/1/2` expert lines and a
+# draft-scoped quantization line; this build emits neither. `logger.info_once`
+# also collapses the draft's quantization lines into the target's, so the draft
+# never gets its own. Retargeting is the supported response -- the alternative
+# would have been to accept absent evidence, which is the one thing the gate
+# exists to refuse.
+#
+# Every clause below is a POSITIVE assertion over a line this build really
+# prints, plus vetoes over the defect signatures. Nothing here passes by
+# absence.
+#
+# Regenerate `draft_param_count.expected` rather than editing it by hand:
+#   tools/derive-dspark-param-count.py <snapshot-dir>
+
+# --- Resolved quantization -------------------------------------------------
+# This build reports the resolved method as an engine-config field. The draft
+# is loaded from the same snapshot under the same resolved method, so a native
+# value here plus the `nvfp4`/`modelopt` veto below is what excludes the
+# target-inheritance defect. Anchored on the field itself: an anchor further
+# left would read across the closing paren of `SpeculativeConfig(...)` and
+# report an unrelated field as the draft's.
+draft_quant_patterns:
+  - "\\bquantization=(?P<value>[A-Za-z0-9_.+-]+)"
+
+# The checkpoint's own method. `deepseek_v4_fp8` is the native DeepSeek-V4 FP8
+# path; its experts are E8M0-scaled FP4 (MX), which the required evidence below
+# pins independently.
+native_draft_quant:
+  - deepseek_v4_fp8
+
+target_inherited_quant:
+  - nvfp4
+  - modelopt
+  - modelopt_fp4
+  - modelopt_nvfp4
+
+# --- Expert coverage -------------------------------------------------------
+# This build prints no per-stage expert lines, so per-stage matching would fail
+# on wording rather than on substance. The coverage evidence it does print is
+# the exact loaded-parameter total. Dropping either expert family from any
+# stage changes that total (97 healthy / 91 without shared w1+w3 / 85 without
+# the routed mapping), so an exact 97 is positive evidence that all three
+# stages loaded both families.
+mtp_stages: []
+
+draft_param_count:
+  pattern: "DSpark draft model loaded:\\s*(?P<value>\\d+)\\s*params"
+  expected: 97
+
+# --- Lines that must be present -------------------------------------------
+required_evidence:
+  # DSpark is the speculative method, at the recipe's K5 baseline.
+  dspark_method: "SpeculativeConfig\\(method='dspark'"
+  dspark_k5: "num_spec_tokens=5"
+  # The draft actually loaded, and the speculator was built.
+  draft_loaded: "DSpark draft model loaded:"
+  speculator_captured: "Capturing model for DSpark speculator"
+  # Native MX/E8M0 expert path -- the concrete alternative to NVFP4.
+  ue8m0_scale_fmt: "quantization_config\\.scale_fmt=ue8m0"
+  expert_dtype_fp4: "expert_dtype resolved to 'fp4'"
+  b12x_experts: "Using B12xExperts"
+  mx_quant_mode: "quant_mode=w4a8_mx for E8M0 FP4 weights"
+
+# --- Signatures that must be absent ---------------------------------------
+# Vetoes, not evidence: they only ever subtract from the positive set above.
+forbidden_evidence:
+  target_nvfp4_path: "(?i)\\bnvfp4\\b|\\bmodelopt"
+  scale_mismatch: "(?i)scale[ _-]?mismatch"
+  skipped_weights: "(?i)(skipping|skipped|ignoring) (\\d+ )?weight"
+  unexpected_weights: "(?i)(unexpected|unused|missing) weight"

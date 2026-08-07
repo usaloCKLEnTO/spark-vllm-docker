@@ -33,9 +33,31 @@ a log that simply never mentions `mtp.2` cannot pass:
 | `draft_quantization` | the resolved draft quantization is reported **and** is a native value (`mxfp4`, `fp8`) and never a target-inherited one (`nvfp4`, `modelopt*`) |
 | `mtp.{0,1,2}:routed_experts` | some line confirms the routed expert family for that stage |
 | `mtp.{0,1,2}:shared_experts` | some line confirms the shared expert family for that stage |
+| `draft_param_count` | the draft reports a loaded-parameter total **and** it is exactly the expected one (optional; see below) |
+| `required:<name>` | at least one line matches that named pattern |
+| `forbidden:<name>` | **no** line matches that named pattern |
+
+A `forbidden:` clause is a veto, never evidence. Absence of a bad line cannot
+carry a log on its own — the positive clauses still have to be satisfied, so an
+empty log fails no matter how clean it looks.
 
 Exit codes: `0` all evidence present and correct, `1` evidence missing or
 wrong, `2` usage error (unreadable log, unusable contract).
+
+### Reading a single-line config dump
+
+A vLLM engine prints the speculative group and the target's own fields on one
+line:
+
+```
+... speculative_config=SpeculativeConfig(method='dspark', ...), quantization=X, ...
+```
+
+An anchor such as `dspark` would otherwise reach past the closing paren and
+report `X` — a **target** field — as the draft's resolved path, a false OK for
+evidence the gate never read. A quantization match whose span leaves the group
+its anchor opened is discarded. To read a field on such a line deliberately,
+anchor the pattern on the field itself (`\bquantization=(?P<value>…)`).
 
 ### Using it
 
@@ -60,8 +82,65 @@ mtp_stages: [mtp.0, mtp.1, mtp.2]
 ```
 
 An override cannot weaken the gate into a no-op: an empty `expert_families` or
-`draft_quant_patterns`, an unknown key, or a quantization pattern with no
-`(?P<value>…)` group is a usage error, not a pass.
+`draft_quant_patterns`, an unknown key, a quantization pattern with no
+`(?P<value>…)` group, or an emptied `mtp_stages` with no `draft_param_count` to
+replace it, is a usage error — not a pass.
+
+### The shipped 0731 contracts
+
+The candidate build (`v0.1.dev19023+g30038602b`, B12X sparkinfer) does not use
+the vocabulary the default contract guesses: it prints no per-stage `mtp.N`
+expert lines, and `logger.info_once` collapses the draft's quantization lines
+into the target's, so the draft never gets its own. Two contracts cover it, and
+a deployment is evidenced only when **both** pass, each on its own node:
+
+| Contract | Node | Reads |
+| --- | --- | --- |
+| `dspark-evidence-0731-engine.yaml` | APIServer/EngineCore (head) | resolved engine config + the worker-scoped lines |
+| `dspark-evidence-0731-worker.yaml` | `Worker_TP<n>` peer | worker-scoped lines only |
+
+```bash
+ssh <head>   'docker logs vllm_node 2>&1' | \
+  tools/check-dspark-startup-evidence.py --contract tools/dspark-evidence-0731-engine.yaml
+ssh <peer>   'docker logs vllm_node 2>&1' | \
+  tools/check-dspark-startup-evidence.py --contract tools/dspark-evidence-0731-worker.yaml
+```
+
+The worker contract is not a relaxed copy: a peer log has no engine config in
+it, so the engine contract fails against one *correctly* rather than passing on
+a subset. Every clause a worker can evidence is still required there, the
+coverage total is still exact, and every veto still applies.
+
+## `derive-dspark-param-count.py`
+
+Where the shipped contracts' `draft_param_count: 97` comes from — so it is
+derived, not hand-picked.
+
+This build reports per-stage expert coverage only as a total
+(`DSpark draft model loaded: N params`). That total is usable as coverage
+evidence precisely because losing an expert family changes it. The script
+replays the destination-name mapping in `dspark.py::load_weights` over the
+checkpoint's safetensors **headers** — no tensor bytes, no GPU, no effect on a
+running server — and prints the healthy total beside the counterfactuals:
+
+```bash
+tools/derive-dspark-param-count.py /path/to/snapshots/<revision>
+```
+
+```
+  mtp.0: routed=4 shared=4 params
+  mtp.1: routed=4 shared=4 params
+  mtp.2: routed=4 shared=4 params
+expected_param_count              : 97
+counterfactuals (these must differ, or the count proves nothing):
+  missing shared w1/w3 mappings   : 91
+  missing routed expert mapping   : 85
+```
+
+It exits non-zero if any routed weight matches no expert mapping, or if a
+defect would *not* change the total — because then the count would prove
+nothing and must not be used as coverage evidence. Re-run it and update the
+contracts whenever the checkpoint revision changes.
 
 ### Scope
 

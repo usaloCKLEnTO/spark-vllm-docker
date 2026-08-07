@@ -1,0 +1,62 @@
+# Evidence contract for DeepSeek-V4-Flash-0731 DSpark on a TP PEER (worker) node.
+#
+# Scope: a node that runs only a `Worker_TP<n>` process. Its log never contains
+# the resolved engine config -- APIServer/EngineCore print that on the head node
+# alone -- so the engine contract's config-scoped clauses would fail on wording
+# rather than on substance. This contract asserts everything a worker log really
+# does print, and asserts it positively.
+#
+# This is NOT a relaxed engine contract. Every clause the worker can evidence is
+# still required, the coverage total is still exact, and every veto still
+# applies. Check the head node with `dspark-evidence-0731-engine.yaml`; a
+# deployment is only evidenced when BOTH pass on their own node.
+#
+# Regenerate `draft_param_count.expected` rather than editing it by hand:
+#   tools/derive-dspark-param-count.py <snapshot-dir>
+
+# --- Resolved quantization -------------------------------------------------
+# The worker reports the resolved expert dtype it actually built its MoE layers
+# with. `fp4` here is the checkpoint's native E8M0-scaled FP4 (MX) path; the
+# NVFP4/ModelOpt values remain refused, and the veto below independently
+# forbids them anywhere in the log.
+draft_quant_patterns:
+  - "expert_dtype resolved to '(?P<value>[A-Za-z0-9_.+-]+)'"
+
+native_draft_quant:
+  - fp4
+  - mxfp4
+  - fp8
+
+target_inherited_quant:
+  - nvfp4
+  - modelopt
+  - modelopt_fp4
+  - modelopt_nvfp4
+
+# --- Expert coverage -------------------------------------------------------
+# As on the engine node: this build reports per-stage coverage only as a total,
+# and that total discriminates (97 healthy / 91 without shared w1+w3 / 85
+# without the routed mapping). Each TP rank loads its own draft and reports its
+# own total, so this is a real per-node assertion.
+mtp_stages: []
+
+draft_param_count:
+  pattern: "DSpark draft model loaded:\\s*(?P<value>\\d+)\\s*params"
+  expected: 97
+
+# --- Lines that must be present -------------------------------------------
+required_evidence:
+  worker_rank: "Worker_TP\\d+"
+  draft_loaded: "DSpark draft model loaded:"
+  speculator_captured: "Capturing model for DSpark speculator"
+  ue8m0_scale_fmt: "quantization_config\\.scale_fmt=ue8m0"
+  expert_dtype_fp4: "expert_dtype resolved to 'fp4'"
+  b12x_experts: "Using B12xExperts"
+  mx_quant_mode: "quant_mode=w4a8_mx for E8M0 FP4 weights"
+
+# --- Signatures that must be absent ---------------------------------------
+forbidden_evidence:
+  target_nvfp4_path: "(?i)\\bnvfp4\\b|\\bmodelopt"
+  scale_mismatch: "(?i)scale[ _-]?mismatch"
+  skipped_weights: "(?i)(skipping|skipped|ignoring) (\\d+ )?weight"
+  unexpected_weights: "(?i)(unexpected|unused|missing) weight"

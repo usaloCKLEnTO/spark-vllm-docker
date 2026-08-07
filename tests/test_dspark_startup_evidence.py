@@ -10,6 +10,7 @@ Run with: python3 -m unittest tests.test_dspark_startup_evidence -v
 """
 
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -254,6 +255,210 @@ class TestContractOverride(EvidenceCase):
         result = run_checker(build_log(), "--contract", path)
         self.assertEqual(result.returncode, 2)
         self.assertIn("value", result.stderr)
+
+
+class TestSingleLineConfigDumpAttribution(EvidenceCase):
+    """Regression: a value from OUTSIDE the speculative group is not the draft's.
+
+    The observed 0731 build prints one engine-config line holding the
+    speculative group and the target's own fields side by side. An anchor like
+    `dspark` reached past the closing paren and reported `quantization=...`,
+    a TARGET field, as the draft's resolved path -- a false OK for evidence the
+    gate never actually read.
+    """
+
+    CONFIG_DUMP = (
+        "INFO 08-07 11:13:48 [core.py:116] Initializing a V1 LLM engine with "
+        "config: model='/snap', speculative_config=SpeculativeConfig("
+        "method='dspark', model='/snap', num_spec_tokens=5), tokenizer='/snap', "
+        "quantization={quant}, quantization_config=None, seed=0"
+    )
+
+    def test_a_target_field_past_the_speculative_group_is_not_read_as_the_draft(self):
+        """Even a NATIVE-looking target value must not satisfy the draft check."""
+        log = self.CONFIG_DUMP.format(quant="fp8") + "\n"
+        result = run_checker(log)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("draft_quantization", result.stdout + result.stderr)
+        self.assertIn("no resolved draft quantization", result.stdout)
+
+    def test_a_target_nvfp4_field_does_not_taint_a_real_draft_line(self):
+        """The converse: a genuine draft line still decides the check."""
+        log = self.CONFIG_DUMP.format(quant="modelopt_fp4") + "\n" + build_log()
+        result = run_checker(log)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_field_anchored_pattern_still_reads_the_same_line(self):
+        """Anchoring on the field itself is how a contract reads this shape."""
+        path = write_json_contract(
+            self,
+            {
+                "draft_quant_patterns": [r"\bquantization=(?P<value>[A-Za-z0-9_.+-]+)"],
+                "native_draft_quant": ["deepseek_v4_fp8"],
+            },
+        )
+        log = self.CONFIG_DUMP.format(quant="deepseek_v4_fp8") + "\n"
+        result = run_checker(log, "--contract", path)
+        self.assertIn("deepseek_v4_fp8", result.stdout)
+        self.assertNotIn("no resolved draft quantization", result.stdout)
+
+
+def write_json_contract(case, payload):
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
+        handle.write(json.dumps(payload))
+        path = handle.name
+    case.addCleanup(Path(path).unlink)
+    return path
+
+
+COUNT_CONTRACT = {
+    "mtp_stages": [],
+    "draft_param_count": {
+        "pattern": r"DSpark draft model loaded:\s*(?P<value>\d+)\s*params",
+        "expected": 97,
+    },
+}
+
+
+class TestDraftParamCountCoverage(EvidenceCase):
+    """Coverage by exact total, for builds with no per-stage lines."""
+
+    def log_with_count(self, count):
+        return (
+            "INFO 08-07 11:13:49 dspark.py:141] DSpark draft quantization: mxfp4\n"
+            f"INFO 08-07 11:14:48 [dspark.py:542] DSpark draft model loaded: {count} params\n"
+        )
+
+    def test_the_expected_total_passes(self):
+        path = write_json_contract(self, COUNT_CONTRACT)
+        result = run_checker(self.log_with_count(97), "--contract", path)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_short_total_is_refused(self):
+        """91 is the missing-shared-w1/w3 count; 85 the missing-routed one."""
+        path = write_json_contract(self, COUNT_CONTRACT)
+        for count in (91, 85, 0):
+            with self.subTest(count=count):
+                result = run_checker(self.log_with_count(count), "--contract", path)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("draft_param_count", result.stdout + result.stderr)
+
+    def test_an_absent_count_line_is_refused(self):
+        path = write_json_contract(self, COUNT_CONTRACT)
+        result = run_checker(
+            "INFO 08-07 11:13:49 dspark.py:141] DSpark draft quantization: mxfp4\n",
+            "--contract",
+            path,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("never reported a loaded-parameter total", result.stdout)
+
+    def test_one_good_report_does_not_cover_a_bad_one(self):
+        """Both TP ranks in one captured log: either being short must fail."""
+        path = write_json_contract(self, COUNT_CONTRACT)
+        log = (
+            "INFO 08-07 11:13:49 dspark.py:141] DSpark draft quantization: mxfp4\n"
+            "(Worker_TP0) INFO [dspark.py:542] DSpark draft model loaded: 97 params\n"
+            "(Worker_TP1) INFO [dspark.py:542] DSpark draft model loaded: 91 params\n"
+        )
+        result = run_checker(log, "--contract", path)
+        self.assertEqual(result.returncode, 1)
+
+    def test_dropping_the_stage_list_without_a_count_is_a_usage_error(self):
+        """Emptying mtp_stages must not silently delete expert coverage."""
+        path = write_json_contract(self, {"mtp_stages": []})
+        result = run_checker(build_log(), "--contract", path)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("would not be checked at all", result.stderr)
+
+    def test_a_count_pattern_without_a_value_group_is_rejected(self):
+        path = write_json_contract(
+            self,
+            {"mtp_stages": [], "draft_param_count": {"pattern": r"loaded: \d+", "expected": 97}},
+        )
+        result = run_checker(build_log(), "--contract", path)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("value", result.stderr)
+
+
+class TestRequiredAndForbiddenEvidence(EvidenceCase):
+    def test_a_missing_required_line_is_refused(self):
+        path = write_json_contract(
+            self, {"required_evidence": {"b12x_experts": "Using B12xExperts"}}
+        )
+        result = run_checker(build_log(), "--contract", path)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("required:b12x_experts", result.stdout + result.stderr)
+
+    def test_a_present_required_line_passes(self):
+        path = write_json_contract(
+            self, {"required_evidence": {"b12x_experts": "Using B12xExperts"}}
+        )
+        log = build_log() + "INFO [mxfp4.py:1834] Using B12xExperts\n"
+        result = run_checker(log, "--contract", path)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_forbidden_signature_vetoes_an_otherwise_complete_log(self):
+        path = write_json_contract(
+            self, {"forbidden_evidence": {"nvfp4": r"(?i)\bnvfp4\b|\bmodelopt"}}
+        )
+        log = build_log() + "WARNING [loader.py] scales resolved via modelopt_fp4\n"
+        result = run_checker(log, "--contract", path)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("forbidden:nvfp4", result.stdout + result.stderr)
+
+    def test_a_forbidden_pattern_alone_cannot_carry_an_empty_log(self):
+        """Absence of a bad line is never, by itself, a pass."""
+        path = write_json_contract(
+            self, {"forbidden_evidence": {"nvfp4": r"(?i)\bnvfp4\b"}}
+        )
+        result = run_checker("", "--contract", path)
+        self.assertEqual(result.returncode, 1)
+
+
+class TestShippedContractsStayFailClosed(EvidenceCase):
+    """The committed 0731 contracts must not degrade into rubber stamps."""
+
+    CONTRACTS = (
+        PROJECT_DIR / "tools/dspark-evidence-0731-engine.yaml",
+        PROJECT_DIR / "tools/dspark-evidence-0731-worker.yaml",
+    )
+
+    def setUp(self):
+        try:
+            import yaml  # noqa: F401
+        except ImportError:
+            self.skipTest("PyYAML unavailable; shipped contracts are YAML")
+
+    def test_each_shipped_contract_refuses_an_empty_log(self):
+        for contract in self.CONTRACTS:
+            with self.subTest(contract=contract.name):
+                self.assertTrue(contract.is_file(), f"{contract} is missing")
+                result = run_checker("", "--contract", str(contract))
+                self.assertEqual(
+                    result.returncode, 1, "a shipped contract accepted an empty log"
+                )
+
+    def test_each_shipped_contract_refuses_a_healthy_looking_but_silent_log(self):
+        quiet = (
+            "INFO 08-07 11:17:30 [api_server.py:1701] Starting vLLM API server\n"
+            "INFO 08-07 11:17:30 [api_server.py:1720] Route: /v1/chat/completions\n"
+            "INFO 08-07 11:17:30 [launcher.py:41] Application startup complete.\n"
+        )
+        for contract in self.CONTRACTS:
+            with self.subTest(contract=contract.name):
+                result = run_checker(quiet, "--contract", str(contract))
+                self.assertEqual(result.returncode, 1)
+
+    def test_each_shipped_contract_pins_the_derived_param_count(self):
+        """`expected` is derived by tools/derive-dspark-param-count.py, not chosen."""
+        import yaml
+
+        for contract in self.CONTRACTS:
+            with self.subTest(contract=contract.name):
+                spec = yaml.safe_load(contract.read_text())["draft_param_count"]
+                self.assertEqual(spec["expected"], 97)
+                self.assertIn("value", re.compile(spec["pattern"]).groupindex)
 
 
 if __name__ == "__main__":
