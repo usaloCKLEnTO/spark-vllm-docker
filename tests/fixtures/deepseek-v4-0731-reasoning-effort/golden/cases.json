@@ -1,0 +1,30 @@
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": "Hello"
+    }
+  ],
+  "cases": {
+    "thinking-low": {
+      "thinking_mode": "thinking",
+      "reasoning_effort": "low"
+    },
+    "thinking-high": {
+      "thinking_mode": "thinking",
+      "reasoning_effort": "high"
+    },
+    "thinking-max": {
+      "thinking_mode": "thinking",
+      "reasoning_effort": "max"
+    },
+    "thinking-default-none": {
+      "thinking_mode": "thinking",
+      "reasoning_effort": null
+    },
+    "chat-none": {
+      "thinking_mode": "chat",
+      "reasoning_effort": null
+    }
+  }
+}

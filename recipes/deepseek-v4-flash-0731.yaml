@@ -15,6 +15,7 @@ cluster_only: true
 
 mods:
   - mods/instanttensor-hybrid-draft-loader
+  - mods/fix-deepseek-v4-0731-reasoning-effort
 #   - mods/drop-caches
 
 defaults:
