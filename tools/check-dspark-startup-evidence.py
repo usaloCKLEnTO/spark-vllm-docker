@@ -258,6 +258,25 @@ def validate_types(contract: dict, path: Path | None) -> None:
                         f"{where}: per_stage_method.pattern has no {token} "
                         "placeholder, so it would not be per-stage at all"
                     )
+            # Compile it HERE, with the placeholders filled the way the check
+            # fills them, so a bad regex or a missing capture group is a
+            # documented usage error rather than a traceback mid-run.
+            probe = (
+                value["pattern"]
+                .replace("{stage}", re.escape("mtp.0"))
+                .replace("{family}", re.escape("routed"))
+            )
+            try:
+                compiled = re.compile(probe)
+            except re.error as exc:
+                raise ContractError(
+                    f"{where}: per_stage_method.pattern is not a valid regex: {exc}"
+                ) from exc
+            if "value" not in compiled.groupindex:
+                raise ContractError(
+                    f"{where}: per_stage_method.pattern has no (?P<value>...) "
+                    "group, so no method could be read from a matching line"
+                )
             family = value.get("native_family")
             if family is not None and not isinstance(family, str):
                 raise ContractError(

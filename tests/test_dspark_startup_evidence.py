@@ -506,6 +506,37 @@ class TestMalformedContractsAreUsageErrors(EvidenceCase):
             "mtp_stages": [],
             "draft_param_count": {"pattern": 5, "expected": 97},
         },
+        "per-stage-not-map": {"per_stage_method": ["pattern"]},
+        "per-stage-missing-pattern": {"per_stage_method": {"native_family": "routed"}},
+        "per-stage-pattern-not-str": {"per_stage_method": {"pattern": 5}},
+        "per-stage-no-stage-token": {
+            "per_stage_method": {"pattern": "{family} (?P<value>x)"}
+        },
+        "per-stage-no-family-token": {
+            "per_stage_method": {"pattern": "{stage} (?P<value>x)"}
+        },
+        # A bad regex or a missing capture group must be caught while the
+        # contract is validated, not raised from inside a check.
+        "per-stage-bad-regex": {
+            "per_stage_method": {"pattern": "{stage} {family} ([unclosed (?P<value>x)"}
+        },
+        "per-stage-no-value-group": {
+            "per_stage_method": {"pattern": "{stage} {family} method=\\w+"}
+        },
+        "per-stage-unknown-native-family": {
+            "per_stage_method": {
+                "pattern": "{stage} {family} (?P<value>x)",
+                "native_family": "nope",
+            }
+        },
+        "per-stage-native-family-not-str": {
+            "per_stage_method": {
+                "pattern": "{stage} {family} (?P<value>x)",
+                "native_family": 5,
+            }
+        },
+        "unresolved-values-empty": {"unresolved_values": []},
+        "unresolved-values-not-list": {"unresolved_values": "UNKNOWN"},
     }
 
     def test_every_malformed_contract_is_exit_2_with_a_message(self):

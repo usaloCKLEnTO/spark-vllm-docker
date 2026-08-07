@@ -36,6 +36,14 @@ a log that simply never mentions `mtp.2` cannot pass:
 | `draft_param_count` | the draft reports a loaded-parameter total **and** it is exactly the expected one (optional; see below) |
 | `required:<name>` | at least one line matches that named pattern |
 | `forbidden:<name>` | **no** line matches that named pattern |
+| `<stage>:<family>_method` | that stage REPORTS a resolved method for that family — not an `unresolved_values` placeholder, and on `native_family` a native value on **every** stage |
+
+`expert_families` only proves a stage was *mentioned* next to a family word,
+which a line carrying no method at all satisfies. `per_stage_method` is the
+strong form: without it a log can report one stage properly and merely name
+the rest. Its pattern is compiled at contract-load time with `{stage}` and
+`{family}` substituted, so a bad regex or a missing `(?P<value>…)` group is a
+usage error rather than a traceback mid-run.
 
 A `forbidden:` clause is a veto, never evidence. Absence of a bad line cannot
 carry a log on its own — the positive clauses still have to be satisfied, so an

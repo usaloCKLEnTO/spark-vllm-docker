@@ -23,7 +23,12 @@ a syntax node and checked for:
 
   * uniqueness   -- exactly one definition anywhere in the file;
   * placement    -- a direct member of the class that defines `load_weights`,
-                    with exactly one call inside `load_weights`;
+                    with exactly one call that is a STATEMENT of that method's
+                    body (not nested in a branch or loop), positioned
+                    immediately after `self._finalize_moe()` and before the
+                    draft-loaded summary. Reporting before the MoE is finalized
+                    would describe half-built layers, so adjacency is part of
+                    the contract rather than an accident of insertion;
   * exact slice  -- its source segment must equal `evidence_method.py`, so
                     content grafted onto its body is rejected;
   * boundaries   -- the name may appear exactly twice in the file, the
@@ -167,6 +172,60 @@ def inspect(text: str) -> tuple[str, str]:
     ]
     if len(calls) != 1:
         return PARTIAL, f"{len(calls)} calls inside load_weights (expected 1)"
+
+    # Placement is part of the contract, not an accident: the report must run
+    # after the MoE is finalized (or it would describe half-built layers) and
+    # before the summary line (so a reader sees them together). A call merely
+    # somewhere in load_weights satisfies neither.
+    def _self_call_index(name: str) -> int | None:
+        for index, stmt in enumerate(load_weights.body):
+            if (
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Attribute)
+                and stmt.value.func.attr == name
+            ):
+                return index
+        return None
+
+    call_index = _self_call_index(METHOD_NAME)
+    if call_index is None:
+        return (
+            PARTIAL,
+            f"the call to {METHOD_NAME} is nested inside load_weights rather "
+            "than a statement of its body",
+        )
+    finalize_index = _self_call_index("_finalize_moe")
+    if finalize_index is None:
+        return PARTIAL, "load_weights no longer calls _finalize_moe() directly"
+    if call_index != finalize_index + 1:
+        return (
+            PARTIAL,
+            f"the call is at statement {call_index}, not immediately after "
+            f"_finalize_moe() at {finalize_index}",
+        )
+
+    summary_index = next(
+        (
+            index
+            for index, stmt in enumerate(load_weights.body)
+            if any(
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and "DSpark draft model loaded" in node.value
+                for node in ast.walk(stmt)
+            )
+        ),
+        None,
+    )
+    if summary_index is None:
+        return PARTIAL, "load_weights no longer emits the draft-loaded summary"
+    if call_index >= summary_index:
+        return (
+            PARTIAL,
+            f"the call is at statement {call_index}, not before the "
+            f"draft-loaded summary at {summary_index}",
+        )
     if text.count(CALL_LINE) != 1:
         return (
             PARTIAL,

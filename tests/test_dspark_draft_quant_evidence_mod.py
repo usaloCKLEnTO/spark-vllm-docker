@@ -459,6 +459,50 @@ class TestPatcherPostState(unittest.TestCase):
         self.assertEqual(check.returncode, 1)
         self.assertIn("PARTIAL", check.stdout)
 
+    def test_the_call_moved_before_finalize_moe_is_PARTIAL(self):
+        """Placement is contractual: reporting before _finalize_moe() would
+        describe half-built layers, so it must not read as applied."""
+        self.run_patcher()
+        text = self.target.read_text()
+        moved = text.replace(
+            "        self._finalize_moe()\n        self._log_draft_quant_evidence()\n",
+            "        self._log_draft_quant_evidence()\n        self._finalize_moe()\n",
+            1,
+        )
+        self.assertNotEqual(moved, text)
+        self.target.write_text(moved)
+        check = self.run_patcher("--check")
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("PARTIAL", check.stdout)
+        self.assertIn("immediately after", check.stderr)
+
+    def test_the_call_moved_after_the_summary_is_PARTIAL(self):
+        self.run_patcher()
+        text = self.target.read_text()
+        moved = text.replace("        self._log_draft_quant_evidence()\n", "", 1)
+        moved = moved.replace(
+            "        return loaded_params\n",
+            "        self._log_draft_quant_evidence()\n        return loaded_params\n",
+            1,
+        )
+        self.target.write_text(moved)
+        check = self.run_patcher("--check")
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("PARTIAL", check.stdout)
+
+    def test_the_call_nested_in_a_conditional_is_PARTIAL(self):
+        self.run_patcher()
+        text = self.target.read_text()
+        nested = text.replace(
+            "        self._log_draft_quant_evidence()\n",
+            "        if loaded_params:\n            self._log_draft_quant_evidence()\n",
+            1,
+        )
+        self.target.write_text(nested)
+        check = self.run_patcher("--check")
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("PARTIAL", check.stdout)
+
     def test_an_unparseable_file_is_PARTIAL_not_patched(self):
         self.run_patcher()
         self.target.write_text(self.target.read_text() + "\ndef broken(:\n")
