@@ -102,6 +102,21 @@ DEFAULT_CONTRACT: dict = {
     # `expected` is the count a fully-loaded draft produces. Absence of the
     # line, or any other count, fails.
     "draft_param_count": None,
+    # Values that mean "the runtime did not tell us". Never acceptable as a
+    # resolved method.
+    "unresolved_values": ["UNKNOWN", "ABSENT"],
+    # The strong per-stage form. `expert_families` only asks that a stage be
+    # MENTIONED alongside a family word; this asks that the stage actually
+    # REPORT a resolved method for that family. Without it a log can name every
+    # stage, report a method for one of them, and pass.
+    #
+    #   pattern       -- `{stage}` and `{family}` are substituted literally
+    #                    (not str.format, so regex braces stay safe); must
+    #                    capture `value`.
+    #   native_family -- the family whose method must additionally be a
+    #                    `native_draft_quant` value on EVERY stage. The other
+    #                    families need only a resolved, non-unresolved method.
+    "per_stage_method": None,
 }
 
 CONTRACT_KEYS = frozenset(DEFAULT_CONTRACT)
@@ -161,6 +176,8 @@ _TYPE_RULES = {
     "required_evidence": "map-of-str",
     "forbidden_evidence": "map-of-str",
     "draft_param_count": "count",
+    "unresolved_values": "list-of-str",
+    "per_stage_method": "per-stage-method",
 }
 
 
@@ -220,6 +237,44 @@ def validate_types(contract: dict, path: Path | None) -> None:
                     f"{value['expected']}"
                 )
 
+        elif rule == "per-stage-method":
+            if value is None:
+                continue
+            if not isinstance(value, dict):
+                raise ContractError(
+                    f"{where}: per_stage_method must be a mapping or null, got "
+                    f"{type(value).__name__}"
+                )
+            if "pattern" not in value:
+                raise ContractError(f"{where}: per_stage_method is missing pattern")
+            if not isinstance(value["pattern"], str):
+                raise ContractError(
+                    f"{where}: per_stage_method.pattern must be a string, got "
+                    f"{type(value['pattern']).__name__}"
+                )
+            for token in ("{stage}", "{family}"):
+                if token not in value["pattern"]:
+                    raise ContractError(
+                        f"{where}: per_stage_method.pattern has no {token} "
+                        "placeholder, so it would not be per-stage at all"
+                    )
+            family = value.get("native_family")
+            if family is not None and not isinstance(family, str):
+                raise ContractError(
+                    f"{where}: per_stage_method.native_family must be a string "
+                    f"or absent, got {type(family).__name__}"
+                )
+            if family is not None and family not in contract["expert_families"]:
+                raise ContractError(
+                    f"{where}: per_stage_method.native_family {family!r} is not "
+                    f"one of expert_families ({', '.join(contract['expert_families'])})"
+                )
+
+    if not contract["unresolved_values"]:
+        raise ContractError(
+            f"{where}: unresolved_values is empty; an UNKNOWN method would then "
+            "count as resolved evidence"
+        )
     if not contract["draft_scope_markers"]:
         raise ContractError(
             f"{where}: draft_scope_markers is empty; any quantization field would "
@@ -457,11 +512,109 @@ def check_draft_param_count(lines: list[str], contract: dict) -> list:
     ]
 
 
+def check_per_stage_method(lines: list[str], contract: dict) -> list:
+    """Every stage must REPORT a resolved method for every expert family.
+
+    `check_expert_families` only proves a stage was mentioned next to a family
+    word. That is satisfied by a line carrying no method at all, so a log could
+    report one stage properly and merely name the rest. This closes that: each
+    stage/family pair must produce a method, it must not be an unresolved
+    placeholder, and on the native family it must be a native value on EVERY
+    stage -- not just somewhere in the log.
+    """
+    spec = contract["per_stage_method"]
+    if spec is None:
+        return []
+
+    unresolved = {v.lower() for v in contract["unresolved_values"]}
+    native = {v.lower() for v in contract["native_draft_quant"]}
+    inherited = {v.lower() for v in contract["target_inherited_quant"]}
+    native_family = spec.get("native_family")
+
+    results = []
+    for stage in contract["mtp_stages"]:
+        for family in contract["expert_families"]:
+            pattern = re.compile(
+                spec["pattern"]
+                .replace("{stage}", re.escape(stage))
+                .replace("{family}", re.escape(family))
+            )
+            values = []
+            for line in lines:
+                match = pattern.search(line)
+                if match:
+                    values.append(match.group("value"))
+
+            name = f"{stage}:{family}_method"
+            if not values:
+                results.append(
+                    {
+                        "name": name,
+                        "ok": False,
+                        "reason": (
+                            f"{stage} reports no resolved method for the {family} "
+                            "expert family"
+                        ),
+                        "observed": [],
+                    }
+                )
+                continue
+
+            bad = sorted({v for v in values if v.lower() in unresolved})
+            if bad:
+                results.append(
+                    {
+                        "name": name,
+                        "ok": False,
+                        "reason": (
+                            f"{stage} reports {', '.join(bad)} for the {family} "
+                            "expert family; the runtime did not resolve it"
+                        ),
+                        "observed": values[:3],
+                    }
+                )
+                continue
+
+            if family == native_family:
+                wrong = sorted(
+                    {
+                        v
+                        for v in values
+                        if v.lower() in inherited or v.lower() not in native
+                    }
+                )
+                if wrong:
+                    results.append(
+                        {
+                            "name": name,
+                            "ok": False,
+                            "reason": (
+                                f"{stage} resolved the {family} experts to "
+                                f"{', '.join(wrong)}; expected one of "
+                                f"{', '.join(sorted(native))}"
+                            ),
+                            "observed": values[:3],
+                        }
+                    )
+                    continue
+
+            results.append(
+                {
+                    "name": name,
+                    "ok": True,
+                    "reason": f"resolved to {', '.join(sorted(set(values)))}",
+                    "observed": values[:3],
+                }
+            )
+    return results
+
+
 def evaluate(text: str, contract: dict) -> dict:
     quant_patterns, families = compile_patterns(contract)
     lines = text.splitlines()
     checks = [check_draft_quantization(lines, contract, quant_patterns)]
     checks.extend(check_expert_families(lines, contract, families))
+    checks.extend(check_per_stage_method(lines, contract))
     checks.extend(check_draft_param_count(lines, contract))
     checks.extend(check_required_evidence(lines, contract))
     checks.extend(check_forbidden_evidence(lines, contract))

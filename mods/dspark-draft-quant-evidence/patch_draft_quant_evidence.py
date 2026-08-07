@@ -17,10 +17,20 @@ It reads already-constructed attributes and formats strings. It selects no
 kernel, changes no dtype, and moves no weight -- DSpark behaviour is identical
 with and without it.
 
-Idempotence is decided on the COMPLETE post-state, not a marker substring: the
-exact call line must appear exactly once AND the full method text must be
-present. Anything else -- a stale variant, a partial application, the name in a
-comment -- is reported as PARTIAL and refused rather than mistaken for done.
+Idempotence is decided by PARSING the file, not by searching it. A substring
+test accepts "the exact method, plus anything else", so the method is located as
+a syntax node and checked for:
+
+  * uniqueness   -- exactly one definition anywhere in the file;
+  * placement    -- a direct member of the class that defines `load_weights`,
+                    with exactly one call inside `load_weights`;
+  * exact slice  -- its source segment must equal `evidence_method.py`, so
+                    content grafted onto its body is rejected;
+  * boundaries   -- the name may appear exactly twice in the file, the
+                    definition and its call, so an appended duplicate or a
+                    stray second call site cannot hide alongside a correct one.
+
+Anything else is reported as PARTIAL and refused rather than mistaken for done.
 The result is compiled before anything is written, and the write is an atomic
 same-directory replace.
 
@@ -37,9 +47,11 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import sys
 import tempfile
+import textwrap
 from pathlib import Path
 
 PREFIX = "[dspark-draft-quant-evidence]"
@@ -78,36 +90,107 @@ def method_text() -> str:
     return "\n" + indented
 
 
-def classify(text: str) -> str:
-    """CLEAN, PATCHED, or PARTIAL -- decided on the complete post-state."""
-    expected_method = method_text()
-    calls = text.count(CALL_LINE)
-    has_method = expected_method in text
-    mentions = METHOD_NAME in text
+def expected_method_source() -> str:
+    """The method as written in evidence_method.py, un-indented."""
+    source = METHOD_SOURCE_FILE.read_text()
+    marker = f"def {METHOD_NAME}(self) -> None:"
+    if marker not in source:
+        raise Refused(f"{METHOD_SOURCE_FILE} no longer defines {METHOD_NAME}")
+    return source[source.index(marker) :].strip("\n")
 
-    if calls == 1 and has_method:
-        # Exactly the state this patcher produces.
-        return PATCHED
-    if not mentions and calls == 0:
-        return CLEAN
-    return PARTIAL
+
+def _target_class(tree: ast.Module) -> ast.ClassDef | None:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and any(
+            isinstance(child, ast.FunctionDef) and child.name == "load_weights"
+            for child in node.body
+        ):
+            return node
+    return None
+
+
+def inspect(text: str) -> tuple[str, str]:
+    """(state, reason) decided by PARSING the file, not by substring search.
+
+    A substring test accepts "the exact method, plus anything else" -- a stale
+    duplicate, an extra call, trailing content grafted onto the method body.
+    So the method is located as a syntax node and its exact source slice is
+    compared, its placement and uniqueness are checked, and the file may
+    mention the name exactly twice: the definition and the single call.
+    """
+    mentions = text.count(METHOD_NAME)
+    if mentions == 0:
+        return CLEAN, "no instrumentation present"
+
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as exc:
+        return PARTIAL, f"the file does not parse ({exc})"
+
+    defs = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == METHOD_NAME
+    ]
+    if len(defs) != 1:
+        return PARTIAL, f"{len(defs)} definitions of {METHOD_NAME} (expected 1)"
+
+    target_class = _target_class(tree)
+    if target_class is None:
+        return PARTIAL, "no class defining load_weights was found"
+    if defs[0] not in target_class.body:
+        return PARTIAL, f"{METHOD_NAME} is not a method of the instrumented class"
+
+    # get_source_segment starts at the `def` keyword, so the first line carries
+    # no indentation while the rest do; pad it back before dedenting or the
+    # common prefix is empty and nothing is stripped.
+    segment = ast.get_source_segment(text, defs[0]) or ""
+    padded = " " * defs[0].col_offset + segment
+    if textwrap.dedent(padded).strip("\n") != expected_method_source():
+        return (
+            PARTIAL,
+            "the injected method differs from evidence_method.py (stale, edited, "
+            "or with content appended to its body)",
+        )
+
+    load_weights = next(
+        child
+        for child in target_class.body
+        if isinstance(child, ast.FunctionDef) and child.name == "load_weights"
+    )
+    calls = [
+        node
+        for node in ast.walk(load_weights)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == METHOD_NAME
+    ]
+    if len(calls) != 1:
+        return PARTIAL, f"{len(calls)} calls inside load_weights (expected 1)"
+    if text.count(CALL_LINE) != 1:
+        return (
+            PARTIAL,
+            f"the call line appears {text.count(CALL_LINE)} times at the exact "
+            "expected indentation (expected 1)",
+        )
+
+    # Definition + single call, and nothing else may name it: an appended
+    # duplicate, a leftover comment, or a second call site all land here.
+    if mentions != 2:
+        return (
+            PARTIAL,
+            f"{METHOD_NAME} is mentioned {mentions} times (expected exactly 2: "
+            "the definition and its single call)",
+        )
+    return PATCHED, "definition and call are exactly as this patcher writes them"
+
+
+def classify(text: str) -> str:
+    return inspect(text)[0]
 
 
 def describe_partial(text: str) -> str:
-    calls = text.count(CALL_LINE)
-    has_method = method_text() in text
-    bits = []
-    if calls == 0:
-        bits.append("the call is missing")
-    elif calls > 1:
-        bits.append(f"the call appears {calls} times")
-    if not has_method:
-        bits.append(
-            "the injected method is absent or differs from evidence_method.py"
-        )
-    if not bits:
-        bits.append("the file mentions the method in an unexpected shape")
-    return "; ".join(bits)
+    return inspect(text)[1]
 
 
 def apply(text: str) -> str:

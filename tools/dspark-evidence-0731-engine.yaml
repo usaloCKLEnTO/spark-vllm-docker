@@ -57,6 +57,21 @@ expert_families:
   routed: "(?i)routed[ _-]?experts?"
   shared: "(?i)shared[ _-]?experts?"
 
+# --- Per-stage resolved method (the strong form) ---------------------------
+# `expert_families` above only proves a stage was mentioned next to a family
+# word — a line carrying no `method=` satisfies it. This requires each stage to
+# actually REPORT a resolved method for each family, rejects the UNKNOWN/ABSENT
+# placeholders the instrumentation emits when it cannot resolve one, and
+# requires the ROUTED method to be native on EVERY stage rather than merely
+# somewhere in the log.
+per_stage_method:
+  pattern: "DSpark draft stage {stage} {family}_experts quantization:[^\\n]*?\\bmethod=(?P<value>[A-Za-z0-9_.]+)"
+  native_family: routed
+
+unresolved_values:
+  - UNKNOWN
+  - ABSENT
+
 draft_param_count:
   pattern: "DSpark draft model loaded:\\s*(?P<value>\\d+)\\s*params"
   expected: 97

@@ -225,6 +225,77 @@ class TestInstrumentationSatisfiesTheShippedContracts(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("unresolved_draft_evidence", result.stdout + result.stderr)
 
+    def test_a_stage_that_names_a_family_but_reports_no_method_is_refused(self):
+        """The family word alone must not stand in for a resolved method.
+
+        `expert_families` is satisfied by any line mentioning the stage and the
+        family, so without the per-stage method check a log could report one
+        stage properly and merely NAME the rest.
+        """
+        lines = [line for line in emit() if line.startswith("DSpark draft stage mtp.0")]
+        for stage in (1, 2):
+            for family in ("routed", "shared"):
+                lines.append(
+                    f"DSpark draft stage mtp.{stage} {family}_experts "
+                    "(no quantization reported)"
+                )
+        for contract in CONTRACTS:
+            with self.subTest(contract=contract.name):
+                result = run_checker(full_log(lines), contract)
+                self.assertEqual(result.returncode, 1)
+                out = result.stdout + result.stderr
+                for stage in (1, 2):
+                    for family in ("routed", "shared"):
+                        self.assertIn(f"mtp.{stage}:{family}_method", out)
+
+    def test_a_missing_method_on_a_single_stage_family_is_refused(self):
+        for stage in range(STAGES):
+            for family in ("routed", "shared"):
+                with self.subTest(stage=stage, family=family):
+                    drop = f"DSpark draft stage mtp.{stage} {family}_experts"
+                    lines = [ln for ln in emit() if not ln.startswith(drop)]
+                    result = run_checker(full_log(lines), CONTRACTS[0])
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(
+                        f"mtp.{stage}:{family}_method",
+                        result.stdout + result.stderr,
+                    )
+
+    def test_a_wrong_routed_method_on_a_LATER_stage_is_refused(self):
+        """mtp.0 being native must not cover for mtp.2 inheriting NVFP4."""
+        for stage in range(STAGES):
+            with self.subTest(stage=stage):
+                lines = []
+                for line in emit():
+                    if line.startswith(
+                        f"DSpark draft stage mtp.{stage} routed_experts"
+                    ):
+                        line = line.replace(
+                            "method=Mxfp4MoEMethod", "method=ModelOptNvFp4FusedMoE"
+                        )
+                    lines.append(line)
+                result = run_checker(full_log(lines), CONTRACTS[0])
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(
+                    f"mtp.{stage}:routed_method", result.stdout + result.stderr
+                )
+
+    def test_an_unresolved_method_on_a_single_stage_is_refused(self):
+        for placeholder in ("UNKNOWN", "ABSENT"):
+            with self.subTest(placeholder=placeholder):
+                lines = []
+                for line in emit():
+                    if line.startswith("DSpark draft stage mtp.1 shared_experts"):
+                        line = line.replace(
+                            "method=Fp8LinearMethod", f"method={placeholder}"
+                        )
+                    lines.append(line)
+                result = run_checker(full_log(lines), CONTRACTS[0])
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(
+                    "mtp.1:shared_method", result.stdout + result.stderr
+                )
+
     def test_a_missing_shared_family_on_one_stage_is_refused(self):
         lines = [
             line
@@ -332,6 +403,68 @@ class TestPatcherPostState(unittest.TestCase):
         result = self.run_patcher()
         self.assertEqual(result.returncode, 1)
         self.assertEqual(self.target.read_text().count("_log_draft_quant_evidence"), 0)
+
+    def test_content_appended_to_the_method_body_is_PARTIAL(self):
+        """A substring test passes "the exact method, plus anything else"."""
+        self.run_patcher()
+        text = self.target.read_text()
+        marker = '            "DSpark draft stage mtp.%d shared_experts quantization: method=%s",\n'
+        self.assertIn(marker, text)
+        self.target.write_text(
+            text.replace(
+                marker,
+                marker + '            # grafted on after the exact method text\n',
+                1,
+            )
+        )
+        check = self.run_patcher("--check")
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("PARTIAL", check.stdout)
+
+    def test_a_trailing_duplicate_of_the_method_is_PARTIAL(self):
+        """The exact method IS present -- and so is a stale second copy."""
+        self.run_patcher()
+        text = self.target.read_text()
+        start = text.index("    def _log_draft_quant_evidence(self) -> None:")
+        end = text.index("\n    def _finalize_moe(self)", start)
+        duplicate = text[start:end]
+        self.target.write_text(text + "\n\nclass _Stale:\n" + duplicate)
+        check = self.run_patcher("--check")
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("PARTIAL", check.stdout)
+
+    def test_an_extra_call_site_outside_load_weights_is_PARTIAL(self):
+        self.run_patcher()
+        text = self.target.read_text()
+        self.target.write_text(
+            text.replace(
+                "    def _finalize_moe(self) -> None:\n",
+                "    def _finalize_moe(self) -> None:\n"
+                "        self._log_draft_quant_evidence()\n",
+                1,
+            )
+        )
+        check = self.run_patcher("--check")
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("PARTIAL", check.stdout)
+
+    def test_the_method_moved_out_of_the_instrumented_class_is_PARTIAL(self):
+        self.run_patcher()
+        text = self.target.read_text()
+        start = text.index("    def _log_draft_quant_evidence(self) -> None:")
+        end = text.index("\n    def _finalize_moe(self)", start)
+        moved = text[:start] + text[end:] + "\n\nclass _Elsewhere:\n" + text[start:end]
+        self.target.write_text(moved)
+        check = self.run_patcher("--check")
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("PARTIAL", check.stdout)
+
+    def test_an_unparseable_file_is_PARTIAL_not_patched(self):
+        self.run_patcher()
+        self.target.write_text(self.target.read_text() + "\ndef broken(:\n")
+        check = self.run_patcher("--check")
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("PARTIAL", check.stdout)
 
     def test_a_refused_apply_leaves_the_file_byte_identical(self):
         original = PRISTINE_STUB.replace("        self._finalize_moe()\n", "")

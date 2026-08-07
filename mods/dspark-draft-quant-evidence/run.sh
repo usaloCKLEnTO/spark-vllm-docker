@@ -30,6 +30,12 @@ python3 "$PATCHER" --check "$TARGET_DIR"
 python3 "$PATCHER" "$TARGET_DIR"
 python3 "$PATCHER" --check "$TARGET_DIR"
 
+# The patcher compiles its own result before writing; verify the file on
+# disk imports-compiles too, so a launch never proceeds over a runtime this
+# mod has left unparseable.
+python3 -m py_compile "$TARGET_DIR/nvidia/dspark.py"
+echo "$PREFIX instrumented dspark.py compiles."
+
 find "$TARGET_DIR" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
 
 echo "$PREFIX the draft now reports its own resolved quantization per mtp stage."
