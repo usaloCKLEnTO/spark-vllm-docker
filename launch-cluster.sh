@@ -51,6 +51,12 @@ MEM_SWAP_LIMIT_GB=""
 PIDS_LIMIT="4096"
 SHM_SIZE_GB="64"
 NOFILE_LIMIT="${VLLM_SPARK_NOFILE_LIMIT:-1048576}"
+# RDMA pinned-buffer registration (ibv_reg_mr) needs an unrestricted
+# RLIMIT_MEMLOCK. --privileged does NOT provide it: it grants capabilities but
+# leaves the limit inherited from dockerd (LimitMEMLOCK, 8 MiB by default), so
+# it must be set explicitly. Empty means "do not pass --ulimit memlock",
+# preserving the previous behaviour for callers that do not set it.
+MEMLOCK_LIMIT="${VLLM_SPARK_MEMLOCK_LIMIT:-}"
 PORT_MAPPINGS=()
 VOLUME_MAPPINGS=()
 ENABLE_EARLYOOM="false"
@@ -93,6 +99,8 @@ usage() {
     echo ""
     echo "Environment overrides:"
     echo "  VLLM_SPARK_NOFILE_LIMIT  Docker nofile ulimit for containers (default: 1048576)"
+    echo "  VLLM_SPARK_MEMLOCK_LIMIT Docker memlock ulimit; -1 = unlimited, required for"
+    echo "                           RDMA pinned buffers (default: unset, not passed)"
     echo ""
     echo "Supported .env file variables:"
     echo "  CLUSTER_NODES       Comma-separated list of node IPs"
@@ -331,6 +339,16 @@ if [[ "$ENABLE_EARLYOOM" == "true" && "$KEEP_ENTRYPOINT" == "true" ]]; then
     echo "Error: --earlyoom requires launch-cluster.sh to clear the image entrypoint."
     echo "       Remove --keep-entrypoint so earlyoom can run as the foreground process."
     exit 1
+fi
+
+if [[ -n "$MEMLOCK_LIMIT" ]] && ! [[ "$MEMLOCK_LIMIT" =~ ^(-1|[1-9][0-9]*)$ ]]; then
+    echo "Error: VLLM_SPARK_MEMLOCK_LIMIT must be -1 (unlimited) or a positive integer, got: $MEMLOCK_LIMIT"
+    exit 1
+fi
+
+memlock_ulimit_arg=""
+if [[ -n "$MEMLOCK_LIMIT" ]]; then
+    memlock_ulimit_arg="--ulimit memlock=${MEMLOCK_LIMIT}:${MEMLOCK_LIMIT}"
 fi
 
 if ! [[ "$NOFILE_LIMIT" =~ ^[1-9][0-9]*$ ]]; then
@@ -1073,10 +1091,10 @@ start_cluster() {
     if [[ "$NON_PRIVILEGED_MODE" == "true" ]]; then
         echo "Running in non-privileged mode..."
         docker_caps_args="--cap-add=IPC_LOCK"
-        docker_resource_args="--ulimit nofile=${NOFILE_LIMIT}:${NOFILE_LIMIT} --shm-size=${SHM_SIZE_GB}g --device=/dev/infiniband --memory ${MEM_LIMIT_GB}g --memory-swap ${MEM_SWAP_LIMIT_GB}g --pids-limit ${PIDS_LIMIT}"
+        docker_resource_args="--ulimit nofile=${NOFILE_LIMIT}:${NOFILE_LIMIT} ${memlock_ulimit_arg} --shm-size=${SHM_SIZE_GB}g --device=/dev/infiniband --memory ${MEM_LIMIT_GB}g --memory-swap ${MEM_SWAP_LIMIT_GB}g --pids-limit ${PIDS_LIMIT}"
     else
         docker_caps_args="--privileged"
-        docker_resource_args="--ulimit nofile=${NOFILE_LIMIT}:${NOFILE_LIMIT} --ipc=host"
+        docker_resource_args="--ulimit nofile=${NOFILE_LIMIT}:${NOFILE_LIMIT} ${memlock_ulimit_arg} --ipc=host"
     fi
     local keepalive_cmd
     keepalive_cmd="$(container_keepalive_command)"

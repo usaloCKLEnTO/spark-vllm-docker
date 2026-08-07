@@ -112,11 +112,21 @@ around it.
 
 ### The shipped 0731 contracts
 
-The candidate build (`v0.1.dev19023+g30038602b`, B12X sparkinfer) does not use
-the vocabulary the default contract guesses: it prints no per-stage `mtp.N`
-expert lines, and `logger.info_once` collapses the draft's quantization lines
-into the target's, so the draft never gets its own. Two contracts cover it, and
-a deployment is evidenced only when **both** pass, each on its own node:
+**On a STOCK, uninstrumented image**, the candidate build
+(`v0.1.dev19023+g30038602b`, B12X sparkinfer) does not use the vocabulary the
+default contract guesses: it prints no per-stage `mtp.N` expert lines, and
+`logger.info_once` collapses the draft's quantization lines into the target's,
+so the draft never gets its own.
+
+That is a statement about the stock image, not about the deployment these
+contracts describe. With `mods/dspark-draft-quant-evidence` applied — which
+both contracts require — the draft DOES emit a per-stage line for each expert
+family, carrying the resolved method, the resolved experts path, and the
+packing geometry. The contracts read those lines; they do not work around their
+absence.
+
+Two contracts cover the deployment, and it is evidenced only when **both**
+pass, each on its own node:
 
 | Contract | Node | Reads |
 | --- | --- | --- |
