@@ -183,6 +183,19 @@ def inspect(text: str) -> tuple[str, str]:
             return PARTIAL, f"{len(defs)} definitions of {name} (expected 1)"
         if defs[0] not in target_class.body:
             return PARTIAL, f"{name} is not a method of the instrumented class"
+        # ast.get_source_segment starts at `def`, so decorators sit OUTSIDE the
+        # slice compared below: an added @staticmethod would leave the body
+        # byte-identical while breaking every `self.<name>()` call site.
+        if defs[0].decorator_list:
+            decorators = ", ".join(
+                ast.unparse(d) if hasattr(ast, "unparse") else "<decorator>"
+                for d in defs[0].decorator_list
+            )
+            return (
+                PARTIAL,
+                f"{name} carries decorator(s) @{decorators}; this mod injects a "
+                "plain method and the calls assume one",
+            )
         # get_source_segment starts at the `def` keyword, so the first line
         # carries no indentation while the rest do; pad it back before
         # dedenting or the common prefix is empty and nothing is stripped.
@@ -201,11 +214,16 @@ def inspect(text: str) -> tuple[str, str]:
         if isinstance(child, ast.FunctionDef) and child.name == "load_weights"
     )
 
+    def _self_call_indices(name: str) -> list[int]:
+        return [
+            index
+            for index, stmt in enumerate(load_weights.body)
+            if isinstance(stmt, ast.Expr) and _is_self_call(stmt.value, name)
+        ]
+
     def _self_call_index(name: str) -> int | None:
-        for index, stmt in enumerate(load_weights.body):
-            if isinstance(stmt, ast.Expr) and _is_self_call(stmt.value, name):
-                return index
-        return None
+        found = _self_call_indices(name)
+        return found[0] if found else None
 
     for name in METHOD_NAMES:
         calls = [
@@ -220,9 +238,20 @@ def inspect(text: str) -> tuple[str, str]:
                 "statement of its body",
             )
 
-    finalize_index = _self_call_index("_finalize_moe")
-    if finalize_index is None:
+    finalize_indices = _self_call_indices("_finalize_moe")
+    if not finalize_indices:
         return PARTIAL, "load_weights no longer calls _finalize_moe() directly"
+    if len(finalize_indices) != 1:
+        # Bracketing only means anything against ONE finalization. A second
+        # call elsewhere would leave the pair straddling the first while the
+        # run finalized again afterwards.
+        return (
+            PARTIAL,
+            f"load_weights calls self._finalize_moe() {len(finalize_indices)} "
+            "times (expected exactly 1); the capture/report bracket is only "
+            "meaningful around a single finalization",
+        )
+    finalize_index = finalize_indices[0]
     capture_index = _self_call_index(CAPTURE_NAME)
     report_index = _self_call_index(METHOD_NAME)
 

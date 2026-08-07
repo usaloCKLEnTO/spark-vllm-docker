@@ -910,6 +910,60 @@ class TestPatcherPostState(unittest.TestCase):
         self.assertEqual(check.returncode, 1)
         self.assertIn("PARTIAL", check.stdout)
 
+    def test_a_decorator_on_either_injected_method_is_PARTIAL(self):
+        """`ast.get_source_segment` starts at `def`, so decorators sit outside
+        the compared slice: @staticmethod leaves the body byte-identical while
+        breaking every `self.<name>()` call site."""
+        for name in ("_capture_draft_quant_evidence", "_log_draft_quant_evidence"):
+            for decorator in ("@staticmethod", "@classmethod", "@property"):
+                with self.subTest(method=name, decorator=decorator):
+                    self.target.write_text(PRISTINE_STUB)
+                    self.run_patcher()
+                    text = self.target.read_text()
+                    self.target.write_text(
+                        text.replace(
+                            f"    def {name}(self) -> None:",
+                            f"    {decorator}\n    def {name}(self) -> None:",
+                            1,
+                        )
+                    )
+                    check = self.run_patcher("--check")
+                    self.assertEqual(check.returncode, 1)
+                    self.assertIn("PARTIAL", check.stdout)
+                    self.assertIn("decorator", check.stderr)
+
+    def test_a_second_finalize_moe_after_the_report_is_PARTIAL(self):
+        """The bracket only means something around ONE finalization."""
+        self.run_patcher()
+        text = self.target.read_text()
+        self.target.write_text(
+            text.replace(
+                "        self._log_draft_quant_evidence()\n",
+                "        self._log_draft_quant_evidence()\n"
+                "        self._finalize_moe()\n",
+                1,
+            )
+        )
+        check = self.run_patcher("--check")
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("PARTIAL", check.stdout)
+        self.assertIn("2 times", check.stderr)
+
+    def test_a_second_finalize_moe_before_the_capture_is_PARTIAL(self):
+        self.run_patcher()
+        text = self.target.read_text()
+        self.target.write_text(
+            text.replace(
+                "        self._capture_draft_quant_evidence()\n",
+                "        self._finalize_moe()\n"
+                "        self._capture_draft_quant_evidence()\n",
+                1,
+            )
+        )
+        check = self.run_patcher("--check")
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("PARTIAL", check.stdout)
+
     def test_an_unparseable_file_is_PARTIAL_not_patched(self):
         self.run_patcher()
         self.target.write_text(self.target.read_text() + "\ndef broken(:\n")

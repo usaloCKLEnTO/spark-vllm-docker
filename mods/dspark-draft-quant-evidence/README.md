@@ -131,8 +131,17 @@ satisfy both shipped contracts.
 
 Idempotence is decided on the **complete post-state**, never a substring.
 Both methods must be present exactly once, be members of the instrumented
-class, match `evidence_method.py` byte for byte, and have exactly one call each
-— with the calls bracketing `self._finalize_moe()` in the required order. A
+class, carry **no decorators**, match `evidence_method.py` byte for byte, and
+have exactly one call each — with the calls bracketing a **single**
+`self._finalize_moe()` in the required order.
+
+Two of those look redundant and are not. `ast.get_source_segment` starts at the
+`def` keyword, so a decorator sits *outside* the compared slice: an added
+`@staticmethod` leaves the body byte-identical while breaking every
+`self.<name>()` call site. And the bracket only means something around one
+finalization — a second `self._finalize_moe()` elsewhere in `load_weights`
+would leave the pair straddling the first while the run finalized again
+afterwards. A
 stale variant, a half-application, a reordered pair, or the name in a comment
 reports `PARTIAL` and is refused rather than mistaken for done. The result is
 compiled before anything is written, and the write is an atomic same-directory
