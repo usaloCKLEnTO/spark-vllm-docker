@@ -110,12 +110,22 @@ tokens, so `draft` is not satisfied inside `redraft_config` or
 
 That boundary is decided by Python identifier semantics, not by a regex class.
 `\w` excludes combining marks and connector punctuation other than `_`, yet
-both continue an identifier — `drafẗ_quantization` and `draft‿quantization` are
-valid names, and a `\w` boundary would call the marker bounded in each. A
-neighbouring character disqualifies the match when appending it to a valid
+both continue an identifier. Written unambiguously as escapes:
+
+| Identifier | Trailing character | `\w`? | Continues an identifier? |
+| --- | --- | --- | --- |
+| `draft\u0308_quantization` | U+0308 COMBINING DIAERESIS (Mn) | no | **yes** |
+| `draft\u203fquantization` | U+203F UNDERTIE (Pc) | no | **yes** |
+
+A `\w` boundary called the marker bounded in both, while it was still embedded
+in a larger name. The sequence must be **decomposed** to show this: a
+precomposed character such as U+1E97 is itself a `\w` character and does not
+even contain the literal `draft`, so it demonstrates nothing.
+
+A neighbouring character disqualifies the match when appending it to a valid
 identifier keeps it valid; genuine separators (space, punctuation, string
-edges) do not. Both
-halves are load-bearing, and the second was learned the hard way:
+edges) do not.
+Both halves are load-bearing, and the second was learned the hard way:
 
 - Without the paren rule, a `dspark` anchor reads past `SpeculativeConfig(...)`
   into the target's `quantization=` field.

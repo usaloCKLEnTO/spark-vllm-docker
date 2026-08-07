@@ -76,11 +76,18 @@ def _is_identifier_continuation(char: str) -> bool:
 
     Regex boundaries are the wrong tool here. `\\w` excludes combining marks
     (Mn) and connector punctuation (Pc) other than `_`, yet both continue an
-    identifier -- `drafẗ_quantization` and `draft‿quantization` are valid
-    names. A `\\w` boundary therefore looked satisfied while the marker was
-    still embedded in a larger identifier. Asking whether appending the
-    character keeps a valid identifier valid uses the same rule Python does,
-    and needs no category table of our own.
+    identifier. Written unambiguously as escapes, "draft\\u0308_quantization"
+    -- the literal marker `draft` followed by U+0308 COMBINING DIAERESIS -- and
+    "draft\\u203fquantization" (U+203F UNDERTIE) are valid identifiers, and a
+    `\\w` boundary called the marker bounded in both while it was still
+    embedded in a larger name.
+
+    The sequence must be DECOMPOSED to demonstrate this. A precomposed
+    character such as U+1E97 is itself a `\\w` character and does not even
+    contain the literal `draft`, so it illustrates nothing.
+
+    Asking whether appending the character keeps a valid identifier valid uses
+    the same rule Python does, and needs no category table of our own.
     """
     return ("a" + char).isidentifier()
 
