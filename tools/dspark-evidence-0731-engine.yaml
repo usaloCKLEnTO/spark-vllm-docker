@@ -35,7 +35,13 @@ draft_scope_markers:
 
 # What the native path actually constructs for fp4 experts that are not NVFP4.
 native_draft_quant:
+  # A quant_method object when the experts go through get_quant_method...
   - Mxfp4MoEMethod
+  # ...and the module's own type on the mega-MoE path, where the routed
+  # experts are a plain nn.Module carrying no quant_method: the
+  # quantization is materialized in their parameters instead. The
+  # scale_block=32 evidence below pins that to MX independently.
+  - DeepseekV4MegaMoEExperts
 
 target_inherited_quant:
   - ModelOptNvFp4FusedMoE
@@ -87,6 +93,9 @@ required_evidence:
   expert_dtype_fp4: "expert_dtype resolved to 'fp4'"
   b12x_experts: "Using B12xExperts"
   mx_quant_mode: "quant_mode=w4a8_mx for E8M0 FP4 weights"
+  # MXFP4 scales one block of 32 weights; NVFP4 uses 16-element blocks
+  # with a second global scale. Read off the DRAFT's own parameters.
+  mx_scale_block_32: "routed_experts quantization:[^\\n]*scale_block=32"
 
 # --- Signatures that must be absent ---------------------------------------
 # Vetoes, not evidence: they only ever subtract from the positive set above.
@@ -94,6 +103,8 @@ forbidden_evidence:
   target_nvfp4_path: "(?i)\\bnvfp4\\b|\\bmodelopt"
   # The instrumentation reports what it cannot resolve rather than guessing.
   unresolved_draft_evidence: "DSpark draft stage[^\\n]*\\b(UNKNOWN|ABSENT)\\b"
+  # NVFP4 block geometry on the draft's routed experts.
+  nvfp4_scale_block: "routed_experts quantization:[^\\n]*scale_block=16\\b"
   scale_mismatch: "(?i)scale[ _-]?mismatch"
   skipped_weights: "(?i)(skipping|skipped|ignoring) (\\d+ )?weight"
   unexpected_weights: "(?i)(unexpected|unused|missing) weight"

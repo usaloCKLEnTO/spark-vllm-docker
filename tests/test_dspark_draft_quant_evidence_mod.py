@@ -80,14 +80,39 @@ def load_injected_method():
     return module._log_draft_quant_evidence, captured
 
 
-def build_model(routed="Mxfp4MoEMethod", shared="Fp8LinearMethod", stages=STAGES):
+HIDDEN = 7168
+
+
+def _mega_moe_experts(class_name):
+    """The mega-MoE routed experts: no quant_method, MX geometry in params.
+
+    Mirrors DeepseekV4MegaMoEExperts as observed in the instrumented run --
+    w13_weight packs two FP4 values per byte, and w13_weight_scale carries one
+    E8M0 scale per 32 weights.
+    """
+    weight = _Stub(shape=(256, 4096, HIDDEN // 2), dtype="torch.uint8")
+    scale = _Stub(
+        shape=(256, 4096, HIDDEN // 32), dtype="torch.uint8", quant_method="block"
+    )
+    module = type(class_name, (), {})()
+    module.w13_weight = weight
+    module.w13_weight_scale = scale
+    return module
+
+
+def build_model(routed="DeepseekV4MegaMoEExperts", shared="Fp8LinearMethod",
+                stages=STAGES, routed_has_quant_method=False):
     """A stand-in shaped like DSparkDeepseekV4ForCausalLM's real attributes."""
     layers = []
     for _ in range(stages):
+        if not routed:
+            experts = None
+        elif routed_has_quant_method:
+            experts = _Stub(quant_method=_named(routed))
+        else:
+            experts = _mega_moe_experts(routed)
         ffn = _Stub(
-            experts=(
-                _Stub(quant_method=_named(routed)) if routed else None
-            ),
+            experts=experts,
             shared_experts=(
                 _Stub(quant_method=_named(shared)) if shared else None
             ),
@@ -271,7 +296,8 @@ class TestInstrumentationSatisfiesTheShippedContracts(unittest.TestCase):
                         f"DSpark draft stage mtp.{stage} routed_experts"
                     ):
                         line = line.replace(
-                            "method=Mxfp4MoEMethod", "method=ModelOptNvFp4FusedMoE"
+                            f"method={FIXTURE['expected_quant_method']['routed']}",
+                            "method=ModelOptNvFp4FusedMoE",
                         )
                     lines.append(line)
                 result = run_checker(full_log(lines), CONTRACTS[0])

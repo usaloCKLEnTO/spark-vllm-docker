@@ -45,9 +45,40 @@ def _log_draft_quant_evidence(self) -> None:
         if module is None:
             return "ABSENT"
         quant_method = getattr(module, "quant_method", None)
-        if quant_method is None:
-            return "UNKNOWN"
-        return type(quant_method).__name__
+        if quant_method is not None:
+            return type(quant_method).__name__
+        # The mega-MoE routed experts are a plain nn.Module that never goes
+        # through `get_quant_method`, so they carry no `quant_method` at all --
+        # the quantization is materialized directly in their parameters. The
+        # module's own type IS the resolved implementation there.
+        if hasattr(module, "w13_weight") and hasattr(module, "w13_weight_scale"):
+            return type(module).__name__
+        return "UNKNOWN"
+
+    def packing(module) -> str:
+        """The routed experts' materialized packing, as MX-vs-NVFP4 evidence.
+
+        MXFP4 stores one E8M0 scale per 32 weights; NVFP4 uses 16-element
+        blocks with FP8-E4M3 scales and a second global scale. Reading the
+        block size off the draft's OWN parameters therefore separates them
+        without trusting any name.
+        """
+        weight = getattr(module, "w13_weight", None)
+        scale = getattr(module, "w13_weight_scale", None)
+        if weight is None or scale is None:
+            return "scale_kind=UNKNOWN scale_block=UNKNOWN"
+        try:
+            # w13_weight packs two FP4 values per byte, so the unpacked width
+            # is twice the stored one.
+            block = (weight.shape[-1] * 2) // scale.shape[-1]
+        except Exception:
+            block = "UNKNOWN"
+        return (
+            f"scale_kind={getattr(scale, 'quant_method', 'UNKNOWN')} "
+            f"scale_block={block} "
+            f"weight_dtype={getattr(weight, 'dtype', 'UNKNOWN')} "
+            f"scale_dtype={getattr(scale, 'dtype', 'UNKNOWN')}"
+        )
 
     hf_config = getattr(self, "config", None)
     draft_model_config = getattr(self, "draft_model_config", None)
@@ -71,10 +102,11 @@ def _log_draft_quant_evidence(self) -> None:
         shared = getattr(ffn, "shared_experts", None) if ffn is not None else None
         evidence_logger.info(
             "DSpark draft stage mtp.%d routed_experts quantization: "
-            "method=%s draft_quantization=%s expert_dtype=%s "
+            "method=%s %s draft_quantization=%s expert_dtype=%s "
             "moe_quant_algo=%s scale_fmt=%s",
             stage,
             method_name(routed),
+            packing(routed),
             draft_quantization,
             expert_dtype,
             moe_quant_algo,

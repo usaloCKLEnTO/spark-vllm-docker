@@ -1,11 +1,18 @@
 {
-  "comment": "Real 0731 values the instrumentation reads, captured from the deployed checkpoint config.json and the draft ModelConfig. Used to drive the instrumentation-output test at the real runtime shape.",
+  "comment": "Real 0731 values the instrumentation reads, captured from the deployed checkpoint config.json, the draft ModelConfig, and the draft's OWN constructed routed-expert module observed in the instrumented run. Drives the instrumentation-output test at the real runtime shape.",
   "draft_model_config": {
     "quantization": "deepseek_v4_fp8"
   },
   "expected_quant_method": {
-    "routed": "Mxfp4MoEMethod",
+    "routed": "DeepseekV4MegaMoEExperts",
     "shared": "Fp8LinearMethod"
+  },
+  "expected_routed_packing": {
+    "note": "MXFP4 scales one block of 32; NVFP4 uses 16 with a second global scale.",
+    "scale_block": 32,
+    "scale_dtype": "torch.uint8",
+    "scale_kind": "block",
+    "weight_dtype": "torch.uint8"
   },
   "hf_config": {
     "expert_dtype": "fp4",
